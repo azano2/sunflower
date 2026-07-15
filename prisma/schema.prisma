@@ -1,0 +1,85 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Player {
+  id        String   @id @default(cuid())
+  name      String
+  email     String   @unique
+  createdAt DateTime @default(now())
+  wallets   Wallet[]
+}
+
+model Wallet {
+  id           String        @id @default(cuid())
+  playerId     String
+  player       Player        @relation(fields: [playerId], references: [id])
+  balance      Decimal       @default(0) @db.Decimal(18, 2)
+  currency     String        @default("SC")
+  updatedAt    DateTime      @updatedAt
+  transactions Transaction[]
+
+  @@unique([playerId, currency])
+}
+
+model Transaction {
+  id                String             @id @default(cuid())
+  walletId          String
+  wallet            Wallet             @relation(fields: [walletId], references: [id])
+  type              TransactionType
+  amount            Decimal            @db.Decimal(18, 2)
+  referenceId       String?
+  idempotencyKey    String?            @unique @db.VarChar(255)
+  idempotencyRecord IdempotencyRecord? @relation(fields: [idempotencyKey], references: [key], onDelete: Restrict)
+  status            TransactionStatus  @default(COMPLETED)
+  metadata          Json?
+  createdAt         DateTime           @default(now())
+}
+
+model IdempotencyRecord {
+  key          String            @id @db.VarChar(255)
+  operation    WalletOperation
+  playerId     String
+  currency     String
+  requestHash  String            @db.Char(64)
+  status       IdempotencyStatus
+  httpStatus   Int?
+  responseBody Json?
+  createdAt    DateTime          @default(now())
+  completedAt  DateTime?
+  transaction  Transaction?
+
+  @@index([playerId, currency])
+}
+
+enum TransactionType {
+  DEPOSIT
+  WITHDRAWAL
+  BET
+  WIN
+  ROLLBACK
+}
+
+enum TransactionStatus {
+  COMPLETED
+  ROLLED_BACK
+}
+
+enum WalletOperation {
+  DEPOSIT
+  WITHDRAWAL
+  BET
+  WIN
+  ROLLBACK
+}
+
+enum IdempotencyStatus {
+  PROCESSING
+  COMPLETED
+  REJECTED
+}

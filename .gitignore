@@ -1,0 +1,31 @@
+node_modules/
+.npm-cache/
+dist/
+build/
+coverage/
+.env
+.env.*
+!.env.example
+.local/
+*.log
+.DS_Store
+Thumbs.db
+*.tmp
+*.swp
+*.tsbuildinfo
+.vscode/
+.idea/
+
+# Local credentials and private keys
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+credentials.json
+service-account*.json
+
+# Keep checked-in Spec Kit skills, but ignore possible local agent state.
+.agents/**/*.log
+.agents/**/*.token
+.agents/**/*.secret
