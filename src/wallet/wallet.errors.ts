@@ -18,14 +18,39 @@ export interface WalletErrorDetails {
 }
 
 export class WalletDomainError extends Error {
-  constructor(
-    readonly details: WalletErrorDetails,
-    options?: ErrorOptions,
-  ) {
-    super(details.message, options);
+  constructor(readonly details: WalletErrorDetails) {
+    super(details.message);
     this.name = 'WalletDomainError';
   }
 }
+
+export class ResolvedWalletDomainError extends WalletDomainError {
+  constructor(
+    error: WalletDomainError,
+    readonly resolution: WalletCommandResolution,
+  ) {
+    super(error.details);
+    this.name = 'ResolvedWalletDomainError';
+  }
+}
+
+export function isWalletErrorCode(value: unknown): value is WalletErrorCode {
+  return typeof value === 'string' && WALLET_ERROR_CODES.has(value as WalletErrorCode);
+}
+
+const WALLET_ERROR_CODES = new Set<WalletErrorCode>([
+  'INSUFFICIENT_BALANCE',
+  'BET_NOT_FOUND',
+  'BET_ALREADY_SETTLED',
+  'TRANSACTION_NOT_FOUND',
+  'TRANSACTION_NOT_REVERSIBLE',
+  'ALREADY_ROLLED_BACK',
+  'RATE_LIMITED',
+  'PLAYER_NOT_FOUND',
+  'WALLET_NOT_FOUND',
+  'IDEMPOTENCY_KEY_CONFLICT',
+  'TEMPORARY_UNAVAILABLE',
+]);
 
 export const walletErrors = {
   insufficientBalance: () =>
@@ -43,14 +68,11 @@ export const walletErrors = {
       code: 'BET_NOT_FOUND',
       message: 'The referenced bet was not found',
     }),
-  betAlreadySettled: (cause?: unknown) =>
-    new WalletDomainError(
-      {
-        code: 'BET_ALREADY_SETTLED',
-        message: 'The referenced bet is already settled',
-      },
-      cause === undefined ? undefined : { cause },
-    ),
+  betAlreadySettled: () =>
+    new WalletDomainError({
+      code: 'BET_ALREADY_SETTLED',
+      message: 'The referenced bet is already settled',
+    }),
   /**
    * A rolled-back bet is void: its stake is already refunded, so settling it would pay twice. The
    * supplied contract gives `win` only BET_NOT_FOUND and BET_ALREADY_SETTLED, and this is the
@@ -103,3 +125,4 @@ export const walletErrors = {
       message: 'Wallet service is temporarily unavailable',
     }),
 };
+import type { WalletCommandResolution } from './wallet.types';

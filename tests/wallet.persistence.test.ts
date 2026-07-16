@@ -30,6 +30,20 @@ async function fixture(): Promise<WalletFixture> {
 }
 
 describe('wallet persistence invariants', () => {
+  it('stores idempotency results without HTTP-specific columns', async () => {
+    const columns = await prisma.$queryRaw<Array<{ column_name: string }>>`
+      SELECT column_name
+      FROM information_schema.columns
+      WHERE table_schema = current_schema()
+        AND table_name = 'IdempotencyRecord'
+    `;
+    const names = columns.map(({ column_name }) => column_name);
+
+    expect(names).toContain('result');
+    expect(names).not.toContain('httpStatus');
+    expect(names).not.toContain('responseBody');
+  });
+
   it('rejects a stored wallet balance below zero', async () => {
     const wallet = await fixture();
 

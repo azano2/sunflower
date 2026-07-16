@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { INestApplication } from '@nestjs/common';
 import request from 'supertest';
 import { createTestApplication } from './helpers/test-app';
@@ -56,7 +57,7 @@ describe('API Key Guard', () => {
     const response = await request(app.getHttpServer())
       .post('/players/test-id/wallet/deposit')
       .set('X-API-Key', 'test-api-key')
-      .set('X-Idempotency-Key', 'test-key')
+      .set('X-Idempotency-Key', `health-${randomUUID()}`)
       .send({ amount: 100, currency: 'SC' });
 
     expect(response.status).toBe(404);

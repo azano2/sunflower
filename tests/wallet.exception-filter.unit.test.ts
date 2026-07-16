@@ -1,17 +1,16 @@
 import { ArgumentsHost, BadRequestException, HttpStatus } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
 import { walletErrors } from '../src/wallet/wallet.errors';
-import { WalletExceptionFilter } from '../src/wallet/wallet-exception.filter';
-import { WalletHttpResponseMapper } from '../src/wallet/wallet-http-response.mapper';
+import { WalletExceptionFilter } from '../src/wallet/http/wallet-exception.filter';
+import { WalletHttpResponseWriter } from '../src/wallet/http/wallet-http-response.writer';
 
-const filter = new WalletExceptionFilter(new WalletHttpResponseMapper());
+const filter = new WalletExceptionFilter(new WalletHttpResponseWriter());
 
 function responseHarness() {
   const json = jest.fn();
   const status = jest.fn().mockReturnValue({ json });
   const setHeader = jest.fn();
   const host = {
-    switchToHttp: () => ({ getResponse: () => ({ status, setHeader }) }),
+    switchToHttp: () => ({ getResponse: () => ({ status, setHeader, locals: {} }) }),
   } as ArgumentsHost;
   return { host, status, json, setHeader };
 }
@@ -58,13 +57,9 @@ describe('WalletExceptionFilter', () => {
     expect(harness.setHeader).toHaveBeenCalledWith('Retry-After', '3');
   });
 
-  it('maps retryable Prisma failures to a stable temporary response', () => {
+  it('maps a transport-neutral temporary domain failure to service unavailable', () => {
     const harness = responseHarness();
-    const error = new Prisma.PrismaClientKnownRequestError('transaction conflict', {
-      code: 'P2034',
-      clientVersion: '6.19.2',
-    });
-    filter.catch(error, harness.host);
+    filter.catch(walletErrors.temporarilyUnavailable(), harness.host);
 
     expect(harness.status).toHaveBeenCalledWith(HttpStatus.SERVICE_UNAVAILABLE);
     expect(harness.json).toHaveBeenCalledWith({
@@ -73,14 +68,9 @@ describe('WalletExceptionFilter', () => {
     });
   });
 
-  it.each([
-    new Prisma.PrismaClientKnownRequestError('secret constraint detail', {
-      code: 'P2004',
-      clientVersion: '6.19.2',
-    }),
-    new Error('secret unexpected detail'),
-  ])('redacts internal details from %p', (error) => {
+  it('redacts internal details from an unknown error', () => {
     const harness = responseHarness();
+    const error = new Error('secret unexpected detail');
     filter.catch(error, harness.host);
 
     expect(harness.status).toHaveBeenCalledWith(500);

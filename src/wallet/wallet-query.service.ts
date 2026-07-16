@@ -1,39 +1,60 @@
 import { Injectable } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
-import { formatMoney } from './wallet.money';
+import { WalletBalanceCache } from './ports/wallet-balance-cache';
+import { WalletQueryRepository } from './ports/wallet-query.repository';
 import { walletErrors } from './wallet.errors';
-import type { BalanceResponse, HistoryResponse } from './wallet.types';
-import { findWallet, listTransactions, playerExists, type WalletAccount } from './wallet.queries';
-import { presentBalance, presentHistory } from './wallet-operation-results';
+import { formatMoney } from './wallet.money';
+import type {
+  PlayerWalletLookup,
+  WalletAccount,
+  WalletBalanceResult,
+  WalletHistoryResult,
+} from './wallet.types';
 
 @Injectable()
 export class WalletQueryService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly repository: WalletQueryRepository,
+    private readonly balanceCache: WalletBalanceCache,
+  ) {}
 
   async getTransactions(
     playerId: string,
     currency: string,
     page: number,
     limit: number,
-  ): Promise<HistoryResponse> {
-    const wallet = await this.requireWallet(playerId, currency);
-    // One snapshot, so the page and its total cannot disagree with each other.
-    const transactionPage = await this.prisma.$transaction((transaction) =>
-      listTransactions(transaction, wallet.id, page, limit),
-    );
-    return presentHistory(transactionPage.entries, page, limit, transactionPage.total);
+  ): Promise<WalletHistoryResult> {
+    const wallet = requireWallet(await this.repository.findPlayerWallet(playerId, currency));
+    const transactionPage = await this.repository.listTransactionPage(wallet.id, page, limit);
+    return {
+      transactions: transactionPage.entries.map((transaction) => ({
+        id: transaction.id,
+        type: transaction.type,
+        amount: formatMoney(transaction.amount),
+        status: transaction.status,
+        ...(transaction.referenceId ? { referenceId: transaction.referenceId } : {}),
+        createdAt: transaction.createdAt.toISOString(),
+      })),
+      pagination: {
+        page,
+        limit,
+        total: transactionPage.total,
+        totalPages: Math.ceil(transactionPage.total / limit),
+      },
+    };
   }
 
-  /** Reads the authoritative row directly, so a read started after a commit observes it. */
-  async getBalance(playerId: string, currency: string): Promise<BalanceResponse> {
-    const wallet = await this.requireWallet(playerId, currency);
-    return presentBalance(currency, formatMoney(wallet.balance));
+  async getBalance(playerId: string, currency: string): Promise<WalletBalanceResult> {
+    const cached = await this.balanceCache.read(playerId, currency);
+    if (cached !== null) return { currency, balance: cached };
+    const wallet = requireWallet(await this.repository.findPlayerWallet(playerId, currency));
+    const balance = formatMoney(wallet.balance);
+    await this.balanceCache.write(playerId, currency, balance);
+    return { currency, balance };
   }
+}
 
-  private async requireWallet(playerId: string, currency: string): Promise<WalletAccount> {
-    if (!(await playerExists(this.prisma, playerId))) throw walletErrors.playerNotFound();
-    const wallet = await findWallet(this.prisma, playerId, currency);
-    if (!wallet) throw walletErrors.walletNotFound();
-    return wallet;
-  }
+function requireWallet(lookup: PlayerWalletLookup): WalletAccount {
+  if (!lookup.playerFound) throw walletErrors.playerNotFound();
+  if (!lookup.wallet) throw walletErrors.walletNotFound();
+  return lookup.wallet;
 }

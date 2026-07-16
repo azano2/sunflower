@@ -11,11 +11,11 @@ import {
 } from '../src/wallet/idempotency';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import { DepositDto } from '../src/wallet/dto/deposit.dto';
-import { WithdrawDto } from '../src/wallet/dto/withdraw.dto';
-import { BetDto } from '../src/wallet/dto/bet.dto';
-import { WinDto } from '../src/wallet/dto/win.dto';
-import { GetTransactionsDto } from '../src/wallet/dto/get-transactions.dto';
+import { DepositDto } from '../src/wallet/http/dto/deposit.dto';
+import { WithdrawDto } from '../src/wallet/http/dto/withdraw.dto';
+import { BetDto } from '../src/wallet/http/dto/bet.dto';
+import { WinDto } from '../src/wallet/http/dto/win.dto';
+import { GetTransactionsDto } from '../src/wallet/http/dto/get-transactions.dto';
 
 describe('money amount', () => {
   it.each([

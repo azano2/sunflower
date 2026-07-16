@@ -42,17 +42,16 @@ model Transaction {
 }
 
 model IdempotencyRecord {
-  key          String            @id @db.VarChar(255)
-  operation    WalletOperation
-  playerId     String
-  currency     String
-  requestHash  String            @db.Char(64)
-  status       IdempotencyStatus
-  httpStatus   Int?
-  responseBody Json?
-  createdAt    DateTime          @default(now())
-  completedAt  DateTime?
-  transaction  Transaction?
+  key         String            @id @db.VarChar(255)
+  operation   WalletOperation
+  playerId    String
+  currency    String
+  requestHash String            @db.Char(64)
+  status      IdempotencyStatus
+  result      Json?
+  createdAt   DateTime          @default(now())
+  completedAt DateTime?
+  transaction Transaction?
 
   @@index([playerId, currency])
 }

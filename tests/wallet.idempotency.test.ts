@@ -2,14 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { INestApplication } from '@nestjs/common';
 import request from 'supertest';
 import { createRequestIdentity } from '../src/wallet/idempotency';
-import { WalletCommandProcessor } from '../src/wallet/wallet-command.processor';
-import { WalletOperationLogger } from '../src/wallet/wallet-operation.logger';
+import { IdempotentWalletCommandExecutor } from '../src/wallet/idempotent-wallet-command.executor';
+import { PrismaWalletRepository } from '../src/wallet/infrastructure/prisma/prisma-wallet.repository';
 import { MoneyAmount } from '../src/wallet/wallet.money';
-import { creditBalance } from '../src/wallet/wallet.queries';
-import { walletErrors, WalletDomainError } from '../src/wallet/wallet.errors';
+import { walletErrors } from '../src/wallet/wallet.errors';
 import { WalletCommandService } from '../src/wallet/wallet-command.service';
-import { WalletHttpResponseMapper } from '../src/wallet/wallet-http-response.mapper';
-import type { WalletTransactionResponse } from '../src/wallet/wallet.types';
+import type { WalletBalanceCache } from '../src/wallet/ports/wallet-balance-cache';
+import type { WalletCommandResult } from '../src/wallet/wallet.types';
 import { PrismaService } from '../src/prisma/prisma.service';
 import {
   assertWalletReconciled,
@@ -20,19 +19,18 @@ import {
 import { createTestApplication, expectFixedMoney } from './helpers/test-app';
 
 const prisma = new PrismaService();
-const operationLogger = {
-  record: jest.fn(),
-} as unknown as WalletOperationLogger;
-const commandProcessor = new WalletCommandProcessor(
-  prisma,
-  operationLogger,
-  new WalletHttpResponseMapper(),
-);
-const walletCommands = new WalletCommandService(prisma, commandProcessor);
+const repository = new PrismaWalletRepository(prisma);
+const commandExecutor = new IdempotentWalletCommandExecutor(repository);
+const noBalanceCache = {
+  read: async () => null,
+  write: async () => undefined,
+  invalidate: async () => undefined,
+} as WalletBalanceCache;
+const walletCommands = new WalletCommandService(repository, commandExecutor, noBalanceCache);
 const fixtures: WalletFixture[] = [];
 let app: INestApplication;
 
-const success: WalletTransactionResponse = {
+const success: WalletCommandResult = {
   transaction: {
     id: 'transaction-1',
     type: 'DEPOSIT',
@@ -82,30 +80,18 @@ describe('idempotent transaction execution', () => {
     const wallet = await fixture();
     const key = `claim-${randomUUID()}`;
 
-    const result = await commandProcessor.execute(
+    const execution = await commandExecutor.execute(
       key,
       identity(wallet.playerId),
       async () => success,
     );
     const stored = await prisma.idempotencyRecord.findUnique({ where: { key } });
 
-    expect(result).toEqual(success);
+    expect(execution).toEqual({ result: success, resolution: 'executed' });
     expect(stored).toMatchObject({
       status: 'COMPLETED',
-      httpStatus: 200,
-      responseBody: success,
+      result: { kind: 'success', result: success },
     });
-    expect(operationLogger.record).toHaveBeenCalledWith({
-      event: 'wallet_operation',
-      operation: 'DEPOSIT',
-      playerId: wallet.playerId,
-      httpStatus: 200,
-      resultCode: 'COMPLETED',
-      durationMs: expect.any(Number),
-      transactionId: 'transaction-1',
-      resolution: 'executed',
-    });
-    expect(JSON.stringify((operationLogger.record as jest.Mock).mock.calls)).not.toContain(key);
   });
 
   it('stores deterministic domain rejection for exact replay', async () => {
@@ -114,40 +100,36 @@ describe('idempotent transaction execution', () => {
     const reject = () => Promise.reject(walletErrors.insufficientBalance());
 
     await expect(
-      commandProcessor.execute(key, identity(wallet.playerId), reject),
+      commandExecutor.execute(key, identity(wallet.playerId), reject),
     ).rejects.toMatchObject({ details: { code: 'INSUFFICIENT_BALANCE' } });
 
     const secondWork = jest.fn(async () => success);
     await expect(
-      commandProcessor.execute(key, identity(wallet.playerId), secondWork),
+      commandExecutor.execute(key, identity(wallet.playerId), secondWork),
     ).rejects.toMatchObject({ details: { code: 'INSUFFICIENT_BALANCE' } });
     const stored = await prisma.idempotencyRecord.findUnique({ where: { key } });
 
     expect(secondWork).not.toHaveBeenCalled();
     expect(stored).toMatchObject({
       status: 'REJECTED',
-      httpStatus: 400,
-      responseBody: {
-        error: rejected.details.code,
-        message: rejected.details.message,
+      result: {
+        kind: 'rejection',
+        error: rejected.details,
       },
     });
-    expect(operationLogger.record).toHaveBeenCalledWith(
-      expect.objectContaining({ resolution: 'replayed' }),
-    );
   });
 
   it('returns a conflict when a completed key is bound to a changed payload', async () => {
     const wallet = await fixture();
     const key = `conflict-${randomUUID()}`;
-    await commandProcessor.execute(
+    await commandExecutor.execute(
       key,
       identity(wallet.playerId),
       async () => success,
     );
 
     await expect(
-      commandProcessor.execute(
+      commandExecutor.execute(
         key,
         identity(wallet.playerId, 11),
         async () => success,
@@ -155,13 +137,6 @@ describe('idempotent transaction execution', () => {
     ).rejects.toMatchObject({
       details: { code: 'IDEMPOTENCY_KEY_CONFLICT' },
     });
-    expect(operationLogger.record).toHaveBeenCalledWith(
-      expect.objectContaining({
-        httpStatus: 409,
-        resultCode: 'IDEMPOTENCY_KEY_CONFLICT',
-        resolution: 'conflict',
-      }),
-    );
   });
 
   it('rolls back the claim and wallet write when infrastructure work fails', async () => {
@@ -169,11 +144,11 @@ describe('idempotent transaction execution', () => {
     const key = `rollback-${randomUUID()}`;
 
     await expect(
-      commandProcessor.execute(
+      commandExecutor.execute(
         key,
         identity(wallet.playerId),
-        async (client) => {
-          await creditBalance(client, wallet.walletId, MoneyAmount.from(10));
+        async (transaction) => {
+          await transaction.creditBalance(wallet.walletId, MoneyAmount.from(10));
           throw new Error('injected infrastructure failure');
         },
       ),
@@ -218,10 +193,12 @@ describe('idempotent HTTP commands', () => {
         key,
         ...requestIdentity,
         status: 'REJECTED',
-        httpStatus: 400,
-        responseBody: {
-          error: 'INSUFFICIENT_BALANCE',
-          message: 'Wallet balance is insufficient for this operation',
+        result: {
+          kind: 'rejection',
+          error: {
+            code: 'INSUFFICIENT_BALANCE',
+            message: 'Wallet balance is insufficient for this operation',
+          },
         },
         completedAt: new Date(),
       },
@@ -329,13 +306,15 @@ describe('idempotent HTTP commands', () => {
       });
 
     // BET_NOT_FOUND is raised by application logic, so its transaction stays healthy and stores the
-    // rejection inline. (The constraint-raised path, which aborts its own transaction and must be
-    // re-stored in a fresh one, is covered at the unit level in wallet.queries.unit.test.ts.)
+    // rejection inline for the second attempt to replay.
     await expect(attempt()).rejects.toMatchObject({ details: { code: 'BET_NOT_FOUND' } });
     await expect(attempt()).rejects.toMatchObject({ details: { code: 'BET_NOT_FOUND' } });
 
     const stored = await prisma.idempotencyRecord.findUnique({ where: { key } });
-    expect(stored).toMatchObject({ status: 'REJECTED', httpStatus: 404 });
+    expect(stored).toMatchObject({
+      status: 'REJECTED',
+      result: { kind: 'rejection', error: { code: 'BET_NOT_FOUND' } },
+    });
   });
 
   it('returns 409 when an HTTP key is reused with a changed amount', async () => {
@@ -436,6 +415,6 @@ describe('idempotent HTTP commands', () => {
       amount: 5,
       idempotencyKey: key,
     });
-    expect(retry.transaction.type).toBe('WITHDRAWAL');
+    expect(retry.result.transaction.type).toBe('WITHDRAWAL');
   });
 });

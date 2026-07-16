@@ -32,8 +32,7 @@ export class MoneyAmount {
 
   static from(value: number): MoneyAmount {
     if (!isValidMoneyAmount(value)) throw new InvalidMoneyAmountError();
-    const cents = new Decimal(value.toString()).times(CENTS_PER_UNIT);
-    return new MoneyAmount(cents.dividedBy(CENTS_PER_UNIT));
+    return new MoneyAmount(new Decimal(value.toString()));
   }
 
   static fromDecimal(value: Decimal): MoneyAmount {

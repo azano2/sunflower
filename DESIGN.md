@@ -6,8 +6,9 @@ This service manages fictional `SC` and `GC` balances. Its design optimizes for 
 financial correctness under retries, concurrent requests, multiple stateless API instances, and
 optional-infrastructure failure.
 
-PostgreSQL is the financial authority. Redis is used only for fail-open abuse protection; it never
-authorizes a debit, stores a committed outcome, or serves a balance.
+PostgreSQL is the financial authority. Redis is used only fail-open — for abuse protection and a
+TTL-bounded balance cache; it never authorizes a debit or stores a committed outcome, and a Redis
+failure never fails a request.
 
 ## Invariants
 
@@ -19,7 +20,7 @@ authorizes a debit, stores a committed outcome, or serves a balance.
 6. A bet has at most one completed win; an original transaction has at most one completed rollback;
    and a bet is never both settled and reversed.
 7. Rollback appends compensation and never edits or deletes financial history.
-8. Redis failure cannot weaken financial correctness or authoritative balance reads.
+8. Redis failure cannot weaken financial correctness or block balance reads.
 
 These invariants are enforced at more than one layer where useful: request validation narrows input,
 application policy selects legal operations, and PostgreSQL provides the final concurrency and
@@ -32,45 +33,41 @@ flowchart LR
   Client --> Guards[API key + rate limit + validation]
   Guards --> Controller[WalletController]
   Controller --> Commands[WalletCommandService]
-  Commands --> Processor[WalletCommandProcessor]
-  Processor --> Queries[wallet.queries]
-  Queries --> DB[(PostgreSQL)]
+  Commands --> Executor[IdempotentWalletCommandExecutor]
+  Executor --> CommandPort[WalletCommandRepository]
+  CommandPort --> Adapter[PrismaWalletRepository]
+  Adapter --> DB[(PostgreSQL)]
   Controller --> Reads[WalletQueryService]
-  Reads --> Queries
+  Reads --> QueryPort[WalletQueryRepository]
+  QueryPort --> Adapter
   Guards -. quota check .-> Redis[(Redis)]
+  Reads -. cached balance .-> Redis
 ```
 
-| Owner                      | Responsibility                                                                                 |
-| -------------------------- | ---------------------------------------------------------------------------------------------- |
-| DTOs, pipes, API-key guard | Transport shape, exact-money validation, required headers, authentication                      |
-| `WalletRateLimitGuard`     | Per-player and per-IP quota, applied to mutating routes before any database work               |
-| `WalletController`         | Route extraction; returns a body or lets a domain error propagate                              |
-| `WalletCommandService`     | Request identity, player/wallet eligibility, and operation-specific financial policy           |
-| `WalletCommandProcessor`   | Durable replay/claim, bounded database transaction, outcome persistence, and operation logging |
-| `wallet.queries`           | Conditional SQL, row locks, ledger writes, and known uniqueness conflicts                      |
-| `WalletQueryService`       | Deterministic transaction-history reads                                                        |
-| `WalletHttpResponseMapper` | Status, response body, and retry headers                                                       |
-| `WalletExceptionFilter`    | The single place any error becomes an HTTP envelope                                            |
+| Owner                               | Responsibility                                                                                |
+| ----------------------------------- | --------------------------------------------------------------------------------------------- |
+| Wallet HTTP layer                   | DTOs, guards, route extraction, response writing, error translation, and operation logging    |
+| `WalletCommandService`              | Request identity, player/wallet eligibility, operation-specific financial policy, cache drops |
+| `IdempotentWalletCommandExecutor`   | Durable replay/claim ordering and transport-neutral stored command outcomes                   |
+| Command/query repository ports      | Persistence contracts consumed by application services                                        |
+| `PrismaWalletRepository`            | Bounded transactions, conditional SQL, locks, ledger writes, result storage, error mapping    |
+| `WalletQueryService`                | Deterministic transaction-history reads and cached balance reads                              |
+| `WalletBalanceCache`                | Fail-open Redis cache with post-commit invalidation attempts and a TTL on every entry         |
+| `WalletHttpResponseWriter`          | HTTP status, response body, retry headers, and safe success metadata                          |
+| `WalletOperationLoggingInterceptor` | Structured command logs using Nest `Logger` directly                                          |
 
-The command path has no command bus, generic unit of work, or pass-through coordinator. The
-processor is explicitly database-aware because idempotency and wallet effects must share one Prisma
-transaction; the service owns financial policy and knows nothing about claims or replay. That split
-is the reason both exist — not layering for its own sake.
-
-Persistence is a module of functions that take their client first, so a caller inside `$transaction`
-passes the transaction and a caller outside passes the pooled service. There is no transaction-scoped
-rebinding to forget and no repository interface to keep in sync with its only implementation.
+The command path has no command bus or generic unit-of-work framework. Two focused repository ports
+are backed by one Prisma adapter. Its atomic callback supplies a transaction-scoped repository, never
+a Prisma client, so the claim, wallet effect, ledger entry, and stored outcome cannot accidentally use
+different transactions.
 
 ### One error mechanism
 
-Every failure is a `throw walletErrors.x()`, and `WalletExceptionFilter` is the only thing that
-renders one. Services return response bodies; there is no success/failure result type crossing a
-layer boundary, no conversion between throwing and returning, and therefore no second place where a
-`Retry-After` header can be silently dropped.
-
-The single exception is deliberate and contained: `WalletCommandProcessor` holds a rejection as a
-value, privately, because it must durably store and log an outcome _before_ deciding to raise it.
-That type does not leave the file.
+Expected wallet-policy failures are `throw walletErrors.x()`. Transport validation and authentication
+use Nest `HttpException`s. Prisma failures are classified inside the adapter; recognized ambiguous
+transaction failures become transport-neutral application failures, while unknown failures remain
+redacted. The exception filter delegates all response construction to `WalletHttpResponseWriter`.
+Services return application results and throw domain errors without importing HTTP concepts.
 
 ## Money representation
 
@@ -83,7 +80,7 @@ The supplied HTTP contract uses JSON numbers. JavaScript cannot safely express t
 1. Rejects non-numbers, non-finite values, zero, negatives, fractional cents, and values above the public maximum.
 2. Converts the parsed number to decimal text once.
 3. Multiplies with Decimal.js and requires integral cents.
-4. Constructs the value from those cents instead of performing binary money arithmetic.
+4. Retains the Decimal value constructed from that text, without performing binary money arithmetic.
 5. Serializes identity, ledger, and response values with exactly two decimals.
 
 The database retains `DECIMAL(18,2)`. Stored balances may exceed one command's maximum through
@@ -135,12 +132,13 @@ settlement. The `status` column stays in responses because it is part of the sup
 distinguishes a committed entry from a future non-terminal state; it is not a reversal flag.
 
 A consumer asking "is this entry still in effect?" answers it by looking for a `ROLLBACK` entry
-whose `referenceId` is that entry — which is exactly what `hasCompletedRollback` does.
+whose `referenceId` is that entry — which is exactly what `findCompletedReferenceTypes` answers, in
+one query that also reports any completed `WIN` against the same reference.
 
 The cost of that decision is a real obligation, and it is worth stating because missing it is exactly
 how this design bites. Because a reversed entry keeps `status = 'COMPLETED'`, nothing on the row
 itself marks it void; void-ness is only derivable from the referencing entry. Every reader that cares
-must therefore ask. `settleWin` did not: it checked `hasCompletedWin` but not `hasCompletedRollback`,
+must therefore ask. `settleWin` did not: it checked for a completed win but not a completed rollback,
 so a bet that had been rolled back — stake already refunded — could still be settled, paying the
 player twice for one voided bet. The rollback path already refused the opposite order (settled bet →
 `TRANSACTION_NOT_REVERSIBLE`), which is what made the gap easy to miss: the asymmetry looked like
@@ -159,25 +157,25 @@ the same argument the conditional debit relies on, applied to a different row.
 sequenceDiagram
   participant C as Client
   participant S as CommandService
-  participant P as CommandProcessor
-  participant Q as wallet.queries
+  participant E as CommandExecutor
+  participant R as Repository
   participant D as PostgreSQL
 
   C->>S: validated command + idempotency key
   S->>S: exact amount + canonical request identity
-  S->>P: execute(identity, operation)
-  P->>D: read existing key
+  S->>E: execute(identity, operation)
+  E->>R: read existing key
   alt completed matching key
-    D-->>P: stored status and body
-    P-->>C: exact replay
+    R-->>E: stored application outcome
+    E-->>C: exact replay
   else changed identity
-    P-->>C: 409 conflict
+    E-->>C: domain conflict
   else first execution
-    P->>D: BEGIN, set lock timeout, claim key
-    P->>Q: invoke operation, passing the transaction as client
-    Q->>D: wallet effect + immutable ledger entry
-    P->>D: store presented status/body and COMMIT
-    P-->>C: committed result
+    E->>R: executeAtomically(callback)
+    R->>D: BEGIN, set lock timeout, claim key
+    E->>R: wallet effect + immutable ledger entry
+    R->>D: store domain result and COMMIT
+    E-->>C: committed result
   end
 ```
 
@@ -192,8 +190,9 @@ stored, so the same key can retry safely.
 
 Concurrent first use is resolved by the unique-key winner. The loser reads and validates the
 winner's durable result. Ambiguous transaction failures also check durable state before returning
-`503 TEMPORARY_UNAVAILABLE`. Stored JSON is decoded defensively; malformed status/body combinations
-produce the same sanitized 503 rather than unchecked application data.
+`503 TEMPORARY_UNAVAILABLE`. A record missing its stored result or containing an unknown domain error
+code produces the same sanitized 503. HTTP status and envelopes are derived only after replay reaches
+the HTTP layer.
 
 ## Debit concurrency
 
@@ -226,7 +225,12 @@ resolved through durable idempotency state; arbitrary database errors are not bl
 
 A win locks its referenced bet with `FOR UPDATE`, verifies wallet ownership/type/status, checks for a
 completed settlement, credits the wallet, and inserts a referencing `WIN`. A partial unique index on
-completed win references is the final race backstop.
+completed win references is the final race backstop. That index cannot fire in normal operation —
+settlement and reversal serialize on the bet row's lock — so the code does not translate its
+violation into a domain error; if a future bug ever bypassed the lock, the request would map to a
+retryable `503`. The failed transaction would retain no idempotency claim; the next retry would
+execute again, observe the now-completed reference through the normal policy check, and durably store
+the rejection for later replays.
 
 Rollback is compensation, not deletion. It locks the original transaction, verifies ownership and
 reversibility, rejects rollback-of-rollback and settled-bet reversal, applies the opposite wallet
@@ -242,31 +246,32 @@ The consistent mutation order is:
 4. Insert the ledger entry.
 5. Store the public outcome and commit.
 
-## Balance and Redis decision
+## Balance cache
 
-`GET /balance` reads the indexed wallet row directly from PostgreSQL. A read started after a
-successful command therefore observes that command, or a later committed value. No cache sits in
-front of it.
+`GET /balance` is served cache-aside from Redis with invalidate-on-write, exactly as the bonus asks:
+a hit returns the cached formatted balance; a miss reads the authoritative wallet row and caches it;
+and every successful command — deposit, withdrawal, bet, win, rollback — asks Redis to drop the entry
+for its wallet after commit. When that invalidation succeeds and no older cache miss overlaps it, the
+next read observes the command's effect.
 
-The assignment's first bonus proposes caching the balance in Redis. It was evaluated and declined on
-correctness grounds, which is worth stating plainly rather than leaving as an apparent gap. A wallet
-balance is the one value in this service that must not be stale: it is what a player is told they can
-spend. Cache-aside cannot promise that. A reader that misses the cache and then stalls can repopulate
-a value that a commit has already superseded, so the write ordering that would make invalidation
-sufficient is not available to the writer. Invalidation failure adds a second stale path with a
-different duration. Correcting both properly needs versioned write-through coordination, or durable
-repair intent such as an outbox — real machinery, whose failure modes then also need tests.
+The known limits of cache-aside are stated rather than hidden. A reader that misses the cache and then
+stalls can repopulate a value a commit has already superseded, and a lost invalidation (process crash
+between commit and `DEL`, or Redis being unavailable) leaves a stale entry. Every entry has a TTL
+(`WALLET_BALANCE_CACHE_TTL_MS`, default 5 seconds), which bounds how long it remains after its most
+recent cache write; it does not create a strict staleness bound measured from the database commit,
+because a delayed reader can write later. Commands never read the cache — the conditional debit works
+on the PostgreSQL row alone — so staleness can never authorize spending; it can only age a display
+value. Eliminating these windows entirely would need a versioned write-through read model, which is
+listed under higher-scale evolution, to be built against measured need.
 
-What it would buy is one indexed primary-key lookup, which PostgreSQL already serves from shared
-buffers in well under a millisecond. Trading read-after-write correctness on a financial value for
-that is a bad trade at this scale, and the honest engineering answer is to decline the bonus and say
-why. A cache becomes justified under measured read load that PostgreSQL cannot serve, and it should
-then be designed as a versioned read model rather than retrofitted as cache-aside.
+The cache fails open at every call: a Redis error on read degrades to a database read, and a failed
+write or invalidation is logged and ignored. PostgreSQL stays the only financial authority.
 
-Redis is still used, for optional fixed-window per-player and per-IP rate limiting. Its Lua script
+Redis is also used for optional fixed-window per-player and per-IP rate limiting. Its Lua script
 updates both counters atomically. Failure is logged and fails open, because abuse protection must not
-become a financial availability dependency. `test:redis-off` runs the suite with the limiter excluded
-to prove that no financial guarantee and no balance read depends on Redis being reachable.
+become a financial availability dependency. `test:redis-off` points `REDIS_URL` at an unreachable
+local port and runs the suite with the limiter-specific and cache-specific tests excluded. This proves
+that financial guarantees and authoritative balance reads do not depend on Redis.
 
 ### Rate-limit quota trade-off
 
@@ -303,7 +308,8 @@ All public failures use `{ "error": "CODE", "message": "..." }`. Expected domain
 stable statuses; rate limiting adds `Retry-After`. Unknown failures are redacted. No SQL detail,
 constraint name, stack trace, API key, Redis credential, or raw idempotency key is returned.
 
-Structured operation logs include operation, player, HTTP status, duration, transaction ID when
+`WalletOperationLoggingInterceptor` writes structured operation logs directly through Nest `Logger`.
+Records include operation, player, HTTP status, duration, transaction ID when
 present, a `resultCode` (the public error code, or `COMPLETED`), and a `resolution` describing how the
 answer was reached — `executed`, `replayed`, `recovered`, `conflict`, `retryable`, or `failed`. The
 two are separate fields because they answer different questions, and naming them for what they hold
@@ -316,24 +322,21 @@ Behavior changes are introduced at public seams: value-object/DTO validation, HT
 command services, and durable PostgreSQL outcomes. The suite covers:
 
 - exact money boundaries and zero-effect rejection;
-- success and error contracts, headers, and defensive replay decoding;
+- success and error contracts, headers, and exact success/domain-rejection replay;
 - atomic rollback after injected ledger failure;
 - sequential and concurrent idempotency, including the global key namespace;
 - exact-balance and one-cent-short debits;
 - independent-application debit, credit, win, rollback, and duplicate-key races;
 - lock ordering under contention — a win racing a rollback on one bet, and a rollback racing a debit
   on one wallet — asserting no deadlock surfaces as a 500 or 503 and that the wallet still reconciles;
-- known P2002 conflicts translating to domain errors while retaining the driver error as `cause`;
 - database constraints and ledger reconciliation;
-- read-after-write balance reads against PostgreSQL, including with Redis unavailable; and
+- balance-cache hits, TTL expiry, and invalidation on every committed command;
+- read-after-write balance reads, including with Redis unavailable; and
 - rate limiting and fail-open Redis behavior.
 
-Tests that asserted our own writes back to us were removed rather than kept for the count. An
-architecture test that regex-matched import lines had an allowlist that excused the single file
-violating it, so it proved nothing; the stored-outcome re-validation defended against records this
-same transaction had just written; and two stub-only suites existed solely to mock the repository port
-that no longer exists. Their removal is a deliberate reduction in false confidence, with the trade
-noted below.
+ESLint enforces the dependency boundary: application/domain files cannot import Prisma, wallet
+infrastructure, or the wallet HTTP layer. Executor unit tests use repository doubles, while integration
+tests exercise the single Prisma adapter against PostgreSQL.
 
 The executable verification commands live in [README.md](README.md) and CI. Documentation avoids
 recorded test totals so evidence cannot silently become stale. CI also rejects high or critical
@@ -346,31 +349,23 @@ production dependency advisories without forcing a framework-major upgrade into 
 - One mutable projection plus immutable entries is compact for game coins; it is not a general ledger.
 - `READ COMMITTED` plus explicit conditional updates/locks is easier to reason about than applying
   serializable isolation and broad retries to every operation.
-- Idempotency retention/pruning is not implemented because no retry-window contract was supplied.
+- Completed idempotency records are kept forever — there is no pruning job — because no retry-window
+  contract was supplied to bound how long a key must replay.
 - The fixed-window limiter permits boundary bursts; a token bucket would be fairer if measurements required it.
-- Stored idempotent outcomes are no longer re-validated on read. A record corrupted after commit by
-  something outside this service would replay as a `200` rather than a sanitized `503`. The
-  re-validation defended against writes this service had itself just made in the same transaction,
-  which is not a threat model; the malformed-JSON decode guard remains.
+- Stored idempotent outcomes receive lightweight structural validation. Missing results and unknown
+  rejection codes fail closed as `TEMPORARY_UNAVAILABLE`.
 
 ## Rejected abstractions
 
 What was deliberately not built matters as much as what was, and each of these was removed after
 being tried:
 
-- **A repository port.** `WalletRepository` had exactly one implementation, and its most important
-  consumer could not use it as declared: the processor needed transaction-scoped queries, so the port
-  grew a `forTransaction` rebinding, an injected client it sniffed with `'$transaction' in this.client`,
-  and an interface of eleven methods to keep in sync with its only implementor. An abstraction whose
-  own consumer must bypass it is not decoupling anything. Persistence is now a module of functions
-  taking their client first: a caller inside `$transaction` passes the transaction, a caller outside
-  passes the pooled service, and the seam that was pretended at is now explicit in the signature. If a
-  second store ever appears, the port can be extracted then, against a real second case.
-- **A success/failure result type crossing layers.** `WalletCommandResult`, `WalletQueryResult`, and
-  `WalletFailure` converted domain errors into values, which every caller then had to convert back.
-  The exception filter already renders every domain error at one place, so the conversion bought
-  nothing and cost a real bug: the controller's result path dropped `Retry-After`. One mechanism —
-  `throw walletErrors.x()` — cannot drift from itself.
+- **A generic repository or unit-of-work framework.** The feature uses only focused command/query
+  ports and one transaction-scoped callback. It does not expose generic CRUD, client rebinding, or a
+  reusable transaction framework.
+- **A success/failure union crossing layers.** Expected failures remain thrown domain errors, so every
+  caller does not need to unwrap and rethrow them. The executor holds a rejection as a value only long
+  enough to commit and replay it atomically.
 - **A generic error-recovery callback.** Only ambiguous transaction failure needs to consult durable
   state before answering, so that recovery is written once, inline, where it happens rather than
   parameterized for the one caller that exists.

@@ -16,15 +16,25 @@ decisions and scale trade-offs are in [DESIGN.md](DESIGN.md).
 - Conflict detection when an idempotency key is reused for a different operation or payload.
 - One completed win per bet and one completed rollback per original transaction, enforced in PostgreSQL,
   and a bet that is never both settled and reversed.
-- Bonus rollback, authoritative balance, and Redis-backed rate-limit endpoints.
+- Bonus rollback, balance, Redis balance-cache, and Redis-backed rate-limit endpoints.
 - Stable error envelopes, fixed two-decimal money responses, structured operation logs, and graceful Redis degradation.
 
-The assignment's Redis balance-caching bonus was evaluated and declined on correctness grounds, not
-skipped. A balance is the value that must not be stale, and cache-aside cannot promise that: a stalled
-reader can repopulate a value a commit has already superseded, and invalidation failure adds a second
-stale path. What it buys is one indexed primary-key lookup PostgreSQL already serves in well under a
-millisecond, so `GET /balance` reads the wallet row directly and read-after-write is honest. Redis is
-still used — fail-open — for rate limiting. The full reasoning is in [DESIGN.md](DESIGN.md).
+All four bonus challenges are implemented:
+
+| Bonus                            | Where                                                                         |
+| -------------------------------- | ----------------------------------------------------------------------------- |
+| Redis caching of wallet balances | `WalletBalanceCache` — cache-aside reads and post-write invalidation attempts |
+| Rollback endpoint                | `POST /players/:id/wallet/rollback/:transactionId` — compensating transaction |
+| Rate limiting                    | `WalletRateLimitGuard` — per-player and per-IP fixed windows, fail-open Redis |
+| Design doc                       | [DESIGN.md](DESIGN.md) — trade-offs and the 10x/100x evolution plan           |
+
+The Redis balance cache is cache-aside with invalidate-on-write: `GET /balance` serves the cached
+value when present and otherwise reads the authoritative wallet row and caches it; every committed
+command asks Redis to drop the entry for its wallet. Every entry has a short TTL
+(`WALLET_BALANCE_CACHE_TTL_MS`, default 5 seconds), but cache-aside still permits stale display reads
+after a lost invalidation or an overlapping delayed cache miss. The cache fails open — any Redis
+problem degrades to a direct PostgreSQL read rather than failing the request. PostgreSQL remains the
+only financial authority; the trade-offs are in [DESIGN.md](DESIGN.md).
 
 ## Clean setup
 
@@ -65,15 +75,15 @@ Every mutating route also requires a non-empty `X-Idempotency-Key` of at most 25
 Amounts are JSON numbers greater than zero, with at most two fractional digits, and no greater than
 `1000000000.00`. Money in responses is always a fixed two-decimal string.
 
-| Method | Route                                         | Purpose                                   |
-| ------ | --------------------------------------------- | ----------------------------------------- |
-| `POST` | `/players/:id/wallet/deposit`                 | Credit a wallet                           |
-| `POST` | `/players/:id/wallet/withdraw`                | Debit if sufficient funds exist           |
-| `POST` | `/players/:id/wallet/bet`                     | Debit and record a game ID                |
-| `POST` | `/players/:id/wallet/win`                     | Credit one valid, unsettled bet           |
-| `GET`  | `/players/:id/wallet/transactions`            | Return deterministic paginated history    |
-| `GET`  | `/players/:id/wallet/balance`                 | Read the authoritative PostgreSQL balance |
-| `POST` | `/players/:id/wallet/rollback/:transactionId` | Append a compensating transaction         |
+| Method | Route                                         | Purpose                                |
+| ------ | --------------------------------------------- | -------------------------------------- |
+| `POST` | `/players/:id/wallet/deposit`                 | Credit a wallet                        |
+| `POST` | `/players/:id/wallet/withdraw`                | Debit if sufficient funds exist        |
+| `POST` | `/players/:id/wallet/bet`                     | Debit and record a game ID             |
+| `POST` | `/players/:id/wallet/win`                     | Credit one valid, unsettled bet        |
+| `GET`  | `/players/:id/wallet/transactions`            | Return deterministic paginated history |
+| `GET`  | `/players/:id/wallet/balance`                 | Read the balance (Redis-cached)        |
+| `POST` | `/players/:id/wallet/rollback/:transactionId` | Append a compensating transaction      |
 
 Example deposit:
 
@@ -103,7 +113,8 @@ Errors use one shape:
 { "error": "INSUFFICIENT_BALANCE", "message": "Wallet balance is insufficient for this withdrawal" }
 ```
 
-An exact replay returns the stored status and body without another effect. Reusing the key with a
+An exact replay returns the stored application outcome as the same public status and body without
+another effect. Reusing the key with a
 different request returns `409 IDEMPOTENCY_KEY_CONFLICT`; the key namespace is global, so this also
 applies to a key reused across two players. A rate-limited request returns `429` with the same error
 shape and a `Retry-After` header.
@@ -119,23 +130,28 @@ flowchart LR
   Client --> Guards[API key + rate limit + validation]
   Guards --> HTTP[WalletController]
   HTTP --> Service[WalletCommandService]
-  Service --> Processor[WalletCommandProcessor]
-  Processor --> Queries[wallet.queries]
-  Queries --> DB[(PostgreSQL)]
+  Service --> Executor[IdempotentWalletCommandExecutor]
+  Executor --> CommandPort[WalletCommandRepository]
+  CommandPort --> Adapter[PrismaWalletRepository]
+  Adapter --> DB[(PostgreSQL)]
   HTTP --> Query[WalletQueryService]
-  Query --> Queries
+  Query --> QueryPort[WalletQueryRepository]
+  QueryPort --> Adapter
   Guards -. quota check .-> Redis[(Redis)]
+  Query -. cached balance .-> Redis
 ```
 
 - `WalletRateLimitGuard` sheds abusive traffic before any database work.
 - `WalletController` owns validated transport input and HTTP presentation.
-- `WalletCommandService` owns command intent, eligibility, and financial policy.
-- `WalletCommandProcessor` owns the bounded transaction, idempotency state, and replay ordering.
-- `wallet.queries` owns conditional SQL, row locks, ledger writes, and known database conflicts. Its
-  functions take their client first, so the processor passes its transaction and a reader passes the
-  pooled service.
-- `WalletQueryService` owns authoritative balance and history reads.
-- `WalletExceptionFilter` is the only place an error becomes an HTTP response.
+- `WalletCommandService` owns command intent, eligibility, and financial policy, and requests cache
+  invalidation after every committed effect.
+- `IdempotentWalletCommandExecutor` owns idempotency state and replay ordering without knowing Prisma.
+- Focused command/query repository ports isolate the application layer from persistence.
+- `PrismaWalletRepository` owns the bounded transaction, conditional SQL, row locks, eligibility
+  lookups, ledger writes, stored outcomes, and Prisma error classification.
+- `WalletQueryService` owns balance and history reads, in front of the fail-open `WalletBalanceCache`.
+- `WalletHttpResponseWriter` and `WalletExceptionFilter` are the only places application results and
+  errors become HTTP responses. A Nest interceptor emits structured command logs.
 
 The critical debit is one PostgreSQL statement:
 
@@ -179,10 +195,11 @@ npm run test:diagnose
 npm test -- --coverage
 ```
 
-The focused scripts are conveniences; `npm test` runs the complete suite. `test:redis-off` proves
-that financial correctness and authoritative balance reads do not depend on Redis. `test:diagnose`
-adds `--detectOpenHandles`; because it also changes test timing, it is worth running as a second
-opinion on the concurrency suite rather than only as a leak check.
+The focused scripts are conveniences; `npm test` runs the complete suite. `test:redis-off` points
+Redis at an unreachable local port and proves that financial correctness and authoritative balance
+reads do not depend on it. `test:diagnose` adds `--detectOpenHandles`; because it also changes test
+timing, it is worth running as a second opinion on the concurrency suite rather than only as a leak
+check.
 
 ## Configuration
 
@@ -190,7 +207,8 @@ opinion on the concurrency suite rather than only as a leak check.
 | -------------------------------- | ------------------------------------ | ------------------------ |
 | `DATABASE_URL`                   | PostgreSQL connection                | See `.env.example`       |
 | `API_KEY`                        | Wallet route credential              | `test-api-key`           |
-| `REDIS_URL`                      | Optional rate-limit store            | `redis://127.0.0.1:6379` |
+| `REDIS_URL`                      | Optional rate-limit + cache store    | `redis://127.0.0.1:6379` |
+| `WALLET_BALANCE_CACHE_TTL_MS`    | Balance cache time-to-live           | `5000`                   |
 | `WALLET_RATE_LIMIT_ENABLED`      | Enable optional limiter              | `true`                   |
 | `WALLET_RATE_LIMIT_PLAYER_MAX`   | Per-player window maximum            | `100`                    |
 | `WALLET_RATE_LIMIT_IP_MAX`       | Per-IP window maximum                | `10000`                  |
@@ -206,10 +224,12 @@ Never use the development database for destructive experiments. `.env` is ignore
 
 - JSON numeric amounts are retained for contract compatibility, but the public maximum is narrower
   than `DECIMAL(18,2)` so accepted cents are not silently rounded by JavaScript.
-- PostgreSQL remains the only financial authority. Redis failure cannot authorize or block a wallet effect.
-- Persistence is a module of client-first functions rather than a repository port. One implementation
-  did not earn an interface, and the port's own main consumer had to bypass it to get a
-  transaction-scoped client. The service does not add CQRS, a command bus, distributed locks, queues,
-  or speculative microservices. [DESIGN.md](DESIGN.md) records what was rejected and why.
+- PostgreSQL remains the only financial authority. Redis failure cannot authorize or block a wallet
+  effect, and the balance cache degrades to direct database reads.
+- Persistence uses focused command/query repository ports with one Prisma adapter. Transaction scope
+  is exposed only as a callback receiving a transaction repository, so services never receive a
+  Prisma client. The service does not add CQRS, a command bus, distributed locks, queues, or
+  speculative microservices.
 - At higher scale, ledger partitioning, read replicas for history, an outbox for downstream events,
-  and a separately designed versioned cache would be considered only with measured need. See [DESIGN.md](DESIGN.md).
+  and a versioned read model replacing the TTL-bounded cache would be considered only with measured
+  need. See [DESIGN.md](DESIGN.md).

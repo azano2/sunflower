@@ -1,11 +1,11 @@
 import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import Redis from 'ioredis';
+import { walletConfiguration } from '../../wallet.config';
 
 @Injectable()
 export class RedisConnection implements OnModuleDestroy {
   private client?: Redis;
   private unavailableUntil = 0;
-  private readonly url = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
 
   async execute<T>(operation: (client: Redis) => Promise<T>): Promise<T> {
     if (Date.now() < this.unavailableUntil) throw new Error('Redis is temporarily unavailable');
@@ -40,7 +40,7 @@ export class RedisConnection implements OnModuleDestroy {
 
   private getClient(): Redis {
     if (this.client) return this.client;
-    this.client = new Redis(this.url, {
+    this.client = new Redis(walletConfiguration().redisUrl, {
       lazyConnect: true,
       enableOfflineQueue: false,
       maxRetriesPerRequest: 0,

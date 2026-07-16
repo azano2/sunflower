@@ -6,7 +6,7 @@ import {
   WalletRequestLimiter,
 } from '../../ports/wallet-request-limiter';
 import { RedisConnection } from './redis-connection';
-import { positiveIntegerFromEnvironment } from '../../../common/configuration/positive-integer-configuration';
+import { walletConfiguration, type WalletConfiguration } from '../../wallet.config';
 
 const INCREMENT_LIMITS = `
 local playerCount = redis.call('INCR', KEYS[1])
@@ -27,31 +27,36 @@ interface RateLimitResult {
 @Injectable()
 export class RedisWalletRequestLimiter extends WalletRequestLimiter {
   private readonly logger = new Logger(RedisWalletRequestLimiter.name);
-  private readonly prefix = process.env.WALLET_REDIS_KEY_PREFIX ?? 'wallet';
 
   constructor(private readonly connection: RedisConnection) {
     super();
   }
 
   async assertAllowed(context: WalletRequestLimitContext): Promise<void> {
-    if (!this.enabled()) return;
+    const configuration = walletConfiguration();
+    if (!configuration.rateLimitEnabled) return;
 
     let result: RateLimitResult;
     try {
-      result = await this.increment(context);
+      result = await this.increment(context, configuration);
     } catch {
       // Abuse protection must never become a financial availability dependency.
       this.logger.warn({ event: 'wallet_rate_limit_degraded', outcome: 'fail_open' });
       return;
     }
 
-    if (!this.withinLimits(result)) throw walletErrors.rateLimited(this.retryAfterSeconds(result));
+    if (!this.withinLimits(result, configuration)) {
+      throw walletErrors.rateLimited(this.retryAfterSeconds(result));
+    }
   }
 
-  private async increment(context: WalletRequestLimitContext): Promise<RateLimitResult> {
-    const keys = this.keys(context);
+  private async increment(
+    context: WalletRequestLimitContext,
+    configuration: WalletConfiguration,
+  ): Promise<RateLimitResult> {
+    const keys = this.keys(context, configuration.redisKeyPrefix);
     const result = await this.connection.execute((client) =>
-      client.eval(INCREMENT_LIMITS, 2, keys.player, keys.ip, this.windowMilliseconds()),
+      client.eval(INCREMENT_LIMITS, 2, keys.player, keys.ip, configuration.rateLimitWindowMs),
     );
     const values = result as [number, number, number];
     return {
@@ -61,15 +66,18 @@ export class RedisWalletRequestLimiter extends WalletRequestLimiter {
     };
   }
 
-  private keys(context: WalletRequestLimitContext): { player: string; ip: string } {
+  private keys(context: WalletRequestLimitContext, prefix: string): { player: string; ip: string } {
     return {
-      player: `${this.prefix}:rate-limit:v1:player:${context.playerId}`,
-      ip: `${this.prefix}:rate-limit:v1:ip:${this.ipHash(context.clientIp)}`,
+      player: `${prefix}:rate-limit:v1:player:${context.playerId}`,
+      ip: `${prefix}:rate-limit:v1:ip:${this.ipHash(context.clientIp)}`,
     };
   }
 
-  private withinLimits(result: RateLimitResult): boolean {
-    return result.playerCount <= this.playerMaximum() && result.ipCount <= this.ipMaximum();
+  private withinLimits(result: RateLimitResult, configuration: WalletConfiguration): boolean {
+    return (
+      result.playerCount <= configuration.rateLimitPlayerMax &&
+      result.ipCount <= configuration.rateLimitIpMax
+    );
   }
 
   private retryAfterSeconds(result: RateLimitResult): number {
@@ -81,21 +89,5 @@ export class RedisWalletRequestLimiter extends WalletRequestLimiter {
       .update(clientIp ?? 'unknown')
       .digest('hex')
       .slice(0, 16);
-  }
-
-  private enabled(): boolean {
-    return process.env.WALLET_RATE_LIMIT_ENABLED !== 'false';
-  }
-
-  private playerMaximum(): number {
-    return positiveIntegerFromEnvironment('WALLET_RATE_LIMIT_PLAYER_MAX', 100);
-  }
-
-  private ipMaximum(): number {
-    return positiveIntegerFromEnvironment('WALLET_RATE_LIMIT_IP_MAX', 10_000);
-  }
-
-  private windowMilliseconds(): number {
-    return positiveIntegerFromEnvironment('WALLET_RATE_LIMIT_WINDOW_MS', 60_000);
   }
 }

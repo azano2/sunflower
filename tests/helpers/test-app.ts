@@ -1,7 +1,7 @@
 import { INestApplication, NestInterceptor } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { AppModule } from '../../src/app.module';
-import { WalletOperationLogger } from '../../src/wallet/wallet-operation.logger';
+import { WalletOperationLoggingInterceptor } from '../../src/wallet/http/wallet-operation-logging.interceptor';
 import type { Response } from 'supertest';
 
 interface TestApplicationOptions {
@@ -14,8 +14,8 @@ export async function createTestApplication(
   const moduleRef = await Test.createTestingModule({
     imports: [AppModule],
   })
-    .overrideProvider(WalletOperationLogger)
-    .useValue({ record: () => undefined })
+    .overrideProvider(WalletOperationLoggingInterceptor)
+    .useValue({ intercept: (_context: unknown, next: { handle(): unknown }) => next.handle() })
     .compile();
   const app = moduleRef.createNestApplication();
 

@@ -51,3 +51,4 @@ jobs:
       - run: npm run format:check
       - run: npm audit --omit=dev --audit-level=high
       - run: npm test -- --coverage
+      - run: npm run test:redis-off

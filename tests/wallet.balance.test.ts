@@ -61,8 +61,8 @@ describe('authoritative wallet balance', () => {
     expect(response.body).toEqual({ currency: wallet.currency, balance: '123.45' });
   });
 
-  // The endpoint reads the wallet row inside the request, so it cannot serve a value from before a
-  // command that has already returned. This is the whole reason no balance cache sits in front of it.
+  // With Redis available and no overlapping cache miss, each command's invalidation makes the next
+  // balance read observe its effect.
   it('observes every committed command type, including rollback', async () => {
     const wallet = await fixture('100.00');
     const suffix = randomUUID();

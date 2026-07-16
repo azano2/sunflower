@@ -1,255 +1,240 @@
 import { Injectable } from '@nestjs/common';
 import type { Decimal } from 'decimal.js';
-import { PrismaService } from '../prisma/prisma.service';
 import { createRequestIdentity } from './idempotency';
-import { WalletCommandProcessor } from './wallet-command.processor';
-import { MoneyAmount } from './wallet.money';
-import { WalletDomainError, walletErrors } from './wallet.errors';
+import { IdempotentWalletCommandExecutor } from './idempotent-wallet-command.executor';
+import { WalletBalanceCache } from './ports/wallet-balance-cache';
+import {
+  WalletCommandRepository,
+  type WalletTransactionRepository,
+} from './ports/wallet-command.repository';
+import { walletErrors } from './wallet.errors';
+import { formatMoney, MoneyAmount } from './wallet.money';
 import type {
+  AmountCommand,
   BetCommand,
-  BalanceCommand,
   DepositCommand,
-  RequestIdentity,
+  LockedWalletTransaction,
+  PlayerWalletLookup,
   RollbackCommand,
-  WalletTransactionResponse,
+  WalletAccount,
+  WalletCommandExecution,
+  WalletCommandResult,
+  WalletLedgerEntry,
   WinCommand,
   WithdrawalCommand,
 } from './wallet.types';
-import {
-  appendTransaction,
-  creditBalance,
-  debitBalanceIfSufficient,
-  findTransactionCurrency,
-  findWallet,
-  hasCompletedRollback,
-  hasCompletedWin,
-  lockReversibleTransaction,
-  lockTransaction,
-  playerExists,
-  type LockedWalletTransaction,
-  type WalletAccount,
-  type WalletClient,
-} from './wallet.queries';
-import { presentTransaction } from './wallet-operation-results';
-
-type BalanceCommandHandler = (
-  client: WalletClient,
-  wallet: WalletAccount,
-  amount: MoneyAmount,
-) => Promise<WalletTransactionResponse>;
 
 @Injectable()
 export class WalletCommandService {
   constructor(
-    private readonly prisma: PrismaService,
-    private readonly commandProcessor: WalletCommandProcessor,
+    private readonly repository: WalletCommandRepository,
+    private readonly commandExecutor: IdempotentWalletCommandExecutor,
+    private readonly balanceCache: WalletBalanceCache,
   ) {}
 
-  deposit(command: DepositCommand): Promise<WalletTransactionResponse> {
-    return this.handle(command, (client, wallet, amount) =>
-      this.depositFunds(client, wallet, command, amount),
-    );
+  deposit(command: DepositCommand): Promise<WalletCommandExecution> {
+    return this.executeAmountCommand(command);
   }
 
-  withdraw(command: WithdrawalCommand): Promise<WalletTransactionResponse> {
-    return this.handle(command, (client, wallet, amount) =>
-      this.debitAndRecord(client, wallet, command, amount, 'WITHDRAWAL'),
-    );
+  withdraw(command: WithdrawalCommand): Promise<WalletCommandExecution> {
+    return this.executeAmountCommand(command);
   }
 
-  bet(command: BetCommand): Promise<WalletTransactionResponse> {
-    return this.handle(command, (client, wallet, amount) =>
-      this.debitAndRecord(client, wallet, command, amount, 'BET'),
-    );
+  bet(command: BetCommand): Promise<WalletCommandExecution> {
+    return this.executeAmountCommand(command);
   }
 
-  win(command: WinCommand): Promise<WalletTransactionResponse> {
-    return this.handle(command, (client, wallet, amount) =>
-      this.settleWin(client, wallet, command, amount),
-    );
+  win(command: WinCommand): Promise<WalletCommandExecution> {
+    return this.executeAmountCommand(command);
   }
 
-  async rollback(command: RollbackCommand): Promise<WalletTransactionResponse> {
-    const currency = await findTransactionCurrency(this.prisma, command.transactionId);
+  async rollback(command: RollbackCommand): Promise<WalletCommandExecution> {
+    const currency = await this.repository.findTransactionCurrency(command.transactionId);
     const requestIdentity = createRequestIdentity({
       operation: command.operation,
       playerId: command.playerId,
       currency: currency ?? 'UNKNOWN',
       detail: command.transactionId,
     });
-    return this.commandProcessor.execute(command.idempotencyKey, requestIdentity, (client) =>
-      this.compensate(client, command),
+    const execution = await this.commandExecutor.execute(
+      command.idempotencyKey,
+      requestIdentity,
+      (transaction) => this.reverseTransaction(transaction, command),
     );
+    if (currency) await this.balanceCache.invalidate(command.playerId, currency);
+    return execution;
   }
 
-  private async handle(
-    command: BalanceCommand,
-    handler: BalanceCommandHandler,
-  ): Promise<WalletTransactionResponse> {
+  private async executeAmountCommand(command: AmountCommand): Promise<WalletCommandExecution> {
     const amount = MoneyAmount.from(command.amount);
     const requestIdentity = createRequestIdentity({
       operation: command.operation,
       playerId: command.playerId,
       currency: command.currency,
       amount,
-      detail: this.requestFingerprintDetail(command),
+      detail: referenceDetail(command),
     });
-    try {
-      return await this.commandProcessor.execute(
-        command.idempotencyKey,
-        requestIdentity,
-        async (client) => {
-          const wallet = await this.requireWallet(client, command);
-          return handler(client, wallet, amount);
-        },
-      );
-    } catch (error) {
-      if (!this.rejectedByConstraint(error)) throw error;
-      return this.storeRejectionInNewTransaction(command, requestIdentity, error);
+    const execution = await this.commandExecutor.execute(
+      command.idempotencyKey,
+      requestIdentity,
+      async (transaction) => {
+        const lookup = await transaction.findPlayerWallet(command.playerId, command.currency);
+        return this.applyToWallet(transaction, requireWallet(lookup), command, amount);
+      },
+    );
+    await this.balanceCache.invalidate(command.playerId, command.currency);
+    return execution;
+  }
+
+  private applyToWallet(
+    transaction: WalletTransactionRepository,
+    wallet: WalletAccount,
+    command: AmountCommand,
+    amount: MoneyAmount,
+  ): Promise<WalletCommandResult> {
+    switch (command.operation) {
+      case 'DEPOSIT':
+        return this.creditWallet(transaction, wallet, command, amount);
+      case 'WITHDRAWAL':
+      case 'BET':
+        return this.debitWallet(transaction, wallet, command, amount);
+      case 'WIN':
+        return this.settleWin(transaction, wallet, command, amount);
     }
   }
 
-  /**
-   * The database rejected this command, so the statement that raised it also aborted its
-   * transaction and no claim survived. Re-run the key with a handler that only restates the
-   * rejection, so it becomes the key's durable outcome and the caller's retry replays it.
-   */
-  private storeRejectionInNewTransaction(
-    command: BalanceCommand,
-    requestIdentity: RequestIdentity,
-    rejection: WalletDomainError,
-  ): Promise<WalletTransactionResponse> {
-    return this.commandProcessor.execute(command.idempotencyKey, requestIdentity, () =>
-      Promise.reject(new WalletDomainError(rejection.details)),
-    );
-  }
-
-  private rejectedByConstraint(error: unknown): error is WalletDomainError {
-    return error instanceof WalletDomainError && error.cause !== undefined;
-  }
-
-  private async requireWallet(
-    client: WalletClient,
-    command: BalanceCommand,
-  ): Promise<WalletAccount> {
-    if (!(await playerExists(client, command.playerId))) throw walletErrors.playerNotFound();
-    const wallet = await findWallet(client, command.playerId, command.currency);
-    if (!wallet) throw walletErrors.walletNotFound();
-    return wallet;
-  }
-
-  private requestFingerprintDetail(command: BalanceCommand): string | undefined {
-    if (command.operation === 'BET') return command.gameId;
-    if (command.operation === 'WIN') return command.betTransactionId;
-    return undefined;
-  }
-
-  private async depositFunds(
-    client: WalletClient,
+  private async creditWallet(
+    transaction: WalletTransactionRepository,
     wallet: WalletAccount,
     command: DepositCommand,
     amount: MoneyAmount,
-  ): Promise<WalletTransactionResponse> {
-    const balance = await creditBalance(client, wallet.id, amount);
-    const transaction = await appendTransaction(client, {
+  ): Promise<WalletCommandResult> {
+    const balance = await transaction.creditBalance(wallet.id, amount);
+    const ledgerEntry = await transaction.appendTransaction({
       walletId: wallet.id,
       type: 'DEPOSIT',
       amount,
       idempotencyKey: command.idempotencyKey,
     });
-    return presentTransaction(transaction, balance);
+    return createCommandResult(ledgerEntry, balance);
   }
 
-  private async debitAndRecord(
-    client: WalletClient,
+  private async debitWallet(
+    transaction: WalletTransactionRepository,
     wallet: WalletAccount,
     command: WithdrawalCommand | BetCommand,
     amount: MoneyAmount,
-    transactionType: 'WITHDRAWAL' | 'BET',
-  ): Promise<WalletTransactionResponse> {
-    const balance = await debitBalanceIfSufficient(client, wallet.id, amount);
-    if (!balance) {
-      throw transactionType === 'WITHDRAWAL'
-        ? walletErrors.insufficientWithdrawal()
-        : walletErrors.insufficientBalance();
-    }
-    const transaction = await appendTransaction(client, {
+  ): Promise<WalletCommandResult> {
+    const balance = await transaction.debitBalanceIfSufficient(wallet.id, amount);
+    if (!balance) throw insufficientFundsFor(command);
+    const ledgerEntry = await transaction.appendTransaction({
       walletId: wallet.id,
-      type: transactionType,
+      type: command.operation,
       amount,
       idempotencyKey: command.idempotencyKey,
-      ...('gameId' in command ? { gameId: command.gameId } : {}),
+      ...(command.operation === 'BET' ? { gameId: command.gameId } : {}),
     });
-    return presentTransaction(transaction, balance);
+    return createCommandResult(ledgerEntry, balance);
   }
 
   private async settleWin(
-    client: WalletClient,
+    transaction: WalletTransactionRepository,
     wallet: WalletAccount,
     command: WinCommand,
     amount: MoneyAmount,
-  ): Promise<WalletTransactionResponse> {
-    const bet = await lockTransaction(client, command.betTransactionId);
-    if (!this.isValidBet(bet, wallet)) throw walletErrors.betNotFound();
-    if (await hasCompletedWin(client, bet.id)) throw walletErrors.betAlreadySettled();
-    // A rolled-back bet stays COMPLETED by design, so its refund is only visible as a referencing
-    // ROLLBACK entry. Rollback already refuses to reverse a settled bet; without the mirror of that
-    // check here, a rollback that lands first would refund the stake and still pay the win.
-    if (await hasCompletedRollback(client, bet.id)) throw walletErrors.betVoidedByRollback();
-    const balance = await creditBalance(client, wallet.id, amount);
-    const transaction = await appendTransaction(client, {
+  ): Promise<WalletCommandResult> {
+    const bet = await transaction.lockTransaction(command.betTransactionId);
+    if (!isSettleableBet(bet, wallet)) throw walletErrors.betNotFound();
+    const references = await transaction.findCompletedReferenceTypes(bet.id);
+    if (references.has('WIN')) throw walletErrors.betAlreadySettled();
+    if (references.has('ROLLBACK')) throw walletErrors.betVoidedByRollback();
+    const balance = await transaction.creditBalance(wallet.id, amount);
+    const ledgerEntry = await transaction.appendTransaction({
       walletId: wallet.id,
       type: 'WIN',
       amount,
       idempotencyKey: command.idempotencyKey,
       referenceId: command.betTransactionId,
     });
-    return presentTransaction(transaction, balance);
+    return createCommandResult(ledgerEntry, balance);
   }
 
-  private async compensate(
-    client: WalletClient,
+  private async reverseTransaction(
+    transaction: WalletTransactionRepository,
     command: RollbackCommand,
-  ): Promise<WalletTransactionResponse> {
-    const original = await lockReversibleTransaction(client, command.transactionId);
+  ): Promise<WalletCommandResult> {
+    const original = await transaction.lockReversibleTransaction(command.transactionId);
     if (original?.playerId !== command.playerId) throw walletErrors.transactionNotFound();
     if (original.type === 'ROLLBACK' || original.status !== 'COMPLETED') {
       throw walletErrors.transactionNotReversible();
     }
-    if (await hasCompletedRollback(client, original.id)) throw walletErrors.alreadyRolledBack();
-    if (original.type === 'BET' && (await hasCompletedWin(client, original.id))) {
+    const references = await transaction.findCompletedReferenceTypes(original.id);
+    if (references.has('ROLLBACK')) throw walletErrors.alreadyRolledBack();
+    if (original.type === 'BET' && references.has('WIN')) {
       throw walletErrors.transactionNotReversible();
     }
-
     const amount = MoneyAmount.fromDecimal(original.amount);
-    const balance = await this.applyCompensation(client, original.walletId, original.type, amount);
+    const balance = await reverseBalanceEffect(transaction, original, amount);
     if (!balance) throw walletErrors.insufficientBalance();
-    const transaction = await appendTransaction(client, {
+    const ledgerEntry = await transaction.appendTransaction({
       walletId: original.walletId,
       type: 'ROLLBACK',
       amount,
       referenceId: original.id,
       idempotencyKey: command.idempotencyKey,
     });
-    return presentTransaction(transaction, balance);
+    return createCommandResult(ledgerEntry, balance);
   }
+}
 
-  private applyCompensation(
-    client: WalletClient,
-    walletId: string,
-    originalType: LockedWalletTransaction['type'],
-    amount: MoneyAmount,
-  ): Promise<Decimal | null> {
-    if (originalType === 'WITHDRAWAL' || originalType === 'BET') {
-      return creditBalance(client, walletId, amount);
-    }
-    return debitBalanceIfSufficient(client, walletId, amount);
-  }
+function requireWallet(lookup: PlayerWalletLookup): WalletAccount {
+  if (!lookup.playerFound) throw walletErrors.playerNotFound();
+  if (!lookup.wallet) throw walletErrors.walletNotFound();
+  return lookup.wallet;
+}
 
-  private isValidBet(
-    bet: LockedWalletTransaction | null,
-    wallet: WalletAccount,
-  ): bet is LockedWalletTransaction {
-    return Boolean(bet?.type === 'BET' && bet.status === 'COMPLETED' && bet.walletId === wallet.id);
+function referenceDetail(command: AmountCommand): string | undefined {
+  if (command.operation === 'BET') return command.gameId;
+  if (command.operation === 'WIN') return command.betTransactionId;
+  return undefined;
+}
+
+function insufficientFundsFor(command: WithdrawalCommand | BetCommand) {
+  return command.operation === 'WITHDRAWAL'
+    ? walletErrors.insufficientWithdrawal()
+    : walletErrors.insufficientBalance();
+}
+
+function reverseBalanceEffect(
+  transaction: WalletTransactionRepository,
+  original: LockedWalletTransaction,
+  amount: MoneyAmount,
+): Promise<Decimal | null> {
+  if (original.type === 'WITHDRAWAL' || original.type === 'BET') {
+    return transaction.creditBalance(original.walletId, amount);
   }
+  return transaction.debitBalanceIfSufficient(original.walletId, amount);
+}
+
+function isSettleableBet(
+  bet: LockedWalletTransaction | null,
+  wallet: WalletAccount,
+): bet is LockedWalletTransaction {
+  return Boolean(bet?.type === 'BET' && bet.status === 'COMPLETED' && bet.walletId === wallet.id);
+}
+
+function createCommandResult(
+  ledgerEntry: WalletLedgerEntry,
+  balance: Decimal,
+): WalletCommandResult {
+  return {
+    transaction: {
+      id: ledgerEntry.id,
+      type: ledgerEntry.type,
+      amount: formatMoney(ledgerEntry.amount),
+      status: ledgerEntry.status,
+      ...(ledgerEntry.referenceId ? { referenceId: ledgerEntry.referenceId } : {}),
+    },
+    balance: formatMoney(balance),
+  };
 }

@@ -3,7 +3,7 @@ import { APP_FILTER, APP_PIPE } from '@nestjs/core';
 import { PrismaModule } from './prisma/prisma.module';
 import { HealthController } from './health/health.controller';
 import { WalletModule } from './wallet/wallet.module';
-import { WalletExceptionFilter } from './wallet/wallet-exception.filter';
+import { WalletExceptionFilter } from './wallet/http/wallet-exception.filter';
 
 @Module({
   imports: [PrismaModule, WalletModule],

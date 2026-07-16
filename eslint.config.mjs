@@ -31,6 +31,46 @@ export default tseslint.config(
     },
   },
   {
+    files: [
+      'src/wallet/*.service.ts',
+      'src/wallet/idempotent-wallet-command.executor.ts',
+      'src/wallet/idempotency.ts',
+      'src/wallet/wallet.errors.ts',
+      'src/wallet/wallet.money.ts',
+      'src/wallet/wallet.types.ts',
+      'src/wallet/ports/**/*.ts',
+    ],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            {
+              name: '@prisma/client',
+              message: 'Prisma belongs in wallet infrastructure adapters.',
+            },
+            {
+              name: '@nestjs/common',
+              importNames: [
+                'BadRequestException',
+                'HttpException',
+                'HttpStatus',
+                'UnauthorizedException',
+              ],
+              message: 'HTTP concerns belong in the wallet HTTP layer.',
+            },
+          ],
+          patterns: [
+            {
+              group: ['**/prisma/**', '**/infrastructure/**', '**/http/**'],
+              message: 'Application and domain code must depend on ports, not outer layers.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
     files: ['tests/**/*.ts'],
     rules: {
       '@typescript-eslint/array-type': 'off',
