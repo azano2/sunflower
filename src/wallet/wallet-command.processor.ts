@@ -1,108 +1,97 @@
-import { Injectable } from '@nestjs/common';
+import { HttpStatus, Injectable } from '@nestjs/common';
 import { IdempotencyRecord, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { WalletDomainError, walletErrors } from './wallet.errors';
-import { WalletOperationLogger, WalletRetryClassification } from './wallet-operation.logger';
-import type { RequestIdentity, WalletCommandResult } from './wallet.types';
-import { WalletRequestLimitContext, WalletRequestLimiter } from './ports/wallet-request-limiter';
+import { WalletOperationLogger, WalletResultResolution } from './wallet-operation.logger';
+import type { RequestIdentity, WalletErrorBody, WalletTransactionResponse } from './wallet.types';
 import { positiveIntegerFromEnvironment } from '../common/configuration/positive-integer-configuration';
-import { WalletRepository } from './ports/wallet-repository';
-import { PrismaWalletRepository } from './infrastructure/prisma/prisma-wallet.repository';
-import { WalletHttpResponseMapper } from './wallet-http-response.mapper';
-import { walletFailure } from './wallet-operation-results';
+import type { WalletClient } from './wallet.queries';
+import { WalletHttpResponse, WalletHttpResponseMapper } from './wallet-http-response.mapper';
 
-export type WalletCommandHandler = (repository: WalletRepository) => Promise<WalletCommandResult>;
+export type WalletCommandHandler = (client: WalletClient) => Promise<WalletTransactionResponse>;
+
+/**
+ * A committed command outcome. Rejections are values here — and only here — because the processor
+ * must durably store and log one before deciding to raise it. Every other layer uses `throw`.
+ */
+type CommandOutcome =
+  | { kind: 'success'; body: WalletTransactionResponse }
+  | { kind: 'rejection'; error: WalletDomainError };
 
 @Injectable()
 export class WalletCommandProcessor {
   constructor(
     private readonly prisma: PrismaService,
     private readonly operationLogger: WalletOperationLogger,
-    private readonly requestLimiter: WalletRequestLimiter,
-    private readonly walletRepository: PrismaWalletRepository,
     private readonly httpResponseMapper: WalletHttpResponseMapper,
   ) {}
 
-  async process(
+  async execute(
     idempotencyKey: string,
     requestIdentity: RequestIdentity,
     handler: WalletCommandHandler,
-    rateLimitContext: WalletRequestLimitContext = { playerId: requestIdentity.playerId },
-  ): Promise<WalletCommandResult> {
-    return this.processWithContext(idempotencyKey, requestIdentity, handler, rateLimitContext);
+  ): Promise<WalletTransactionResponse> {
+    const outcome = await this.resolveOutcome(idempotencyKey, requestIdentity, handler);
+    if (outcome.kind === 'rejection') throw outcome.error;
+    return outcome.body;
   }
 
-  private async processWithContext(
+  private async resolveOutcome(
     idempotencyKey: string,
     requestIdentity: RequestIdentity,
     handler: WalletCommandHandler,
-    rateLimitContext: WalletRequestLimitContext,
-  ): Promise<WalletCommandResult> {
+  ): Promise<CommandOutcome> {
     const startedAt = Date.now();
     try {
-      const storedResult = await this.findStoredResult(idempotencyKey, requestIdentity);
-      if (storedResult) {
-        this.recordResult(requestIdentity, storedResult, 'replayed', startedAt);
-        return storedResult;
-      }
-      await this.requestLimiter.assertAllowed(rateLimitContext);
-      const result = await this.processNewCommand(idempotencyKey, requestIdentity, handler);
-      this.recordResult(requestIdentity, result, 'executed', startedAt);
-      return result;
+      const stored = await this.findStoredOutcome(idempotencyKey, requestIdentity);
+      if (stored) return this.record(requestIdentity, stored, 'replayed', startedAt);
+      const outcome = await this.runCommand(idempotencyKey, requestIdentity, handler);
+      return this.record(requestIdentity, outcome, 'executed', startedAt);
     } catch (error) {
       if (this.isUniqueClaimConflict(error)) {
-        return this.resolveReplay(idempotencyKey, requestIdentity, startedAt);
+        return this.replayCommittedOutcome(idempotencyKey, requestIdentity, startedAt, 'replayed');
       }
       if (this.isAmbiguousTransactionFailure(error)) {
-        return this.resolveAmbiguousResult(idempotencyKey, requestIdentity, startedAt);
+        return this.replayCommittedOutcome(idempotencyKey, requestIdentity, startedAt, 'recovered');
       }
-      this.recordFailure(requestIdentity, error, this.failureClassification(error), startedAt);
+      this.recordFailure(requestIdentity, error, this.failureResolution(error), startedAt);
       throw error;
     }
   }
 
-  private async resolveReplay(
+  /**
+   * Reached once a competing request owns the key. PostgreSQL blocks a duplicate primary key INSERT
+   * until the holding transaction ends, so a P2002 already implies the winner's record is committed
+   * and visible. An ambiguous failure carries no such guarantee, hence the missing-record 503.
+   */
+  private async replayCommittedOutcome(
     idempotencyKey: string,
     requestIdentity: RequestIdentity,
     startedAt: number,
-  ): Promise<WalletCommandResult> {
+    resolution: WalletResultResolution,
+  ): Promise<CommandOutcome> {
     try {
-      const result = await this.replay(idempotencyKey, requestIdentity);
-      this.recordResult(requestIdentity, result, 'replayed', startedAt);
-      return result;
+      const stored = await this.findStoredOutcome(idempotencyKey, requestIdentity);
+      if (!stored) throw walletErrors.temporarilyUnavailable();
+      return this.record(requestIdentity, stored, resolution, startedAt);
     } catch (error) {
-      this.recordFailure(requestIdentity, error, this.failureClassification(error), startedAt);
+      this.recordFailure(requestIdentity, error, this.failureResolution(error), startedAt);
       throw error;
     }
   }
 
-  private async resolveAmbiguousResult(
-    idempotencyKey: string,
-    requestIdentity: RequestIdentity,
-    startedAt: number,
-  ): Promise<WalletCommandResult> {
-    try {
-      const result = await this.recoverAmbiguousResult(idempotencyKey, requestIdentity);
-      this.recordResult(requestIdentity, result, 'recovered', startedAt);
-      return result;
-    } catch (error) {
-      this.recordFailure(requestIdentity, error, this.failureClassification(error), startedAt);
-      throw error;
-    }
-  }
-
-  private processNewCommand(
+  private async runCommand(
     idempotencyKey: string,
     requestIdentity: RequestIdentity,
     handler: WalletCommandHandler,
-  ): Promise<WalletCommandResult> {
+  ): Promise<CommandOutcome> {
     return this.prisma.$transaction(
       async (transaction) => {
         await this.configureLockTimeout(transaction);
         await this.claim(transaction, idempotencyKey, requestIdentity);
-        const result = await handler(this.walletRepository.forTransaction(transaction));
-        await this.complete(transaction, idempotencyKey, result);
-        return result;
+        const outcome = await this.runHandler(transaction, handler);
+        await this.complete(transaction, idempotencyKey, outcome);
+        return outcome;
       },
       {
         isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
@@ -110,6 +99,29 @@ export class WalletCommandProcessor {
         timeout: positiveIntegerFromEnvironment('WALLET_TRANSACTION_TIMEOUT_MS', 5_000),
       },
     );
+  }
+
+  private async runHandler(
+    transaction: Prisma.TransactionClient,
+    handler: WalletCommandHandler,
+  ): Promise<CommandOutcome> {
+    try {
+      const body = await handler(transaction);
+      return { kind: 'success', body };
+    } catch (error) {
+      if (!(error instanceof WalletDomainError) || this.abortsTransaction(error)) throw error;
+      return { kind: 'rejection', error };
+    }
+  }
+
+  /**
+   * A domain error translated from a database constraint carries the driver error as its cause, and
+   * that statement has already aborted its PostgreSQL transaction — every later statement returns
+   * 25P02. Such a rejection cannot be stored by the transaction that raised it, so it must escape
+   * and be re-stored in a fresh one (WalletCommandService.storeRejectionInNewTransaction).
+   */
+  private abortsTransaction(error: WalletDomainError): boolean {
+    return error.cause !== undefined;
   }
 
   private async configureLockTimeout(transaction: Prisma.TransactionClient): Promise<void> {
@@ -132,13 +144,13 @@ export class WalletCommandProcessor {
   private complete(
     transaction: Prisma.TransactionClient,
     idempotencyKey: string,
-    result: WalletCommandResult,
+    outcome: CommandOutcome,
   ): Promise<IdempotencyRecord> {
-    const response = this.httpResponseMapper.toHttpResponse(result);
+    const response = this.present(outcome);
     return transaction.idempotencyRecord.update({
       where: { key: idempotencyKey },
       data: {
-        status: result.kind === 'success' ? 'COMPLETED' : 'REJECTED',
+        status: outcome.kind === 'success' ? 'COMPLETED' : 'REJECTED',
         httpStatus: response.status,
         responseBody: response.body as unknown as Prisma.InputJsonValue,
         completedAt: new Date(),
@@ -146,31 +158,38 @@ export class WalletCommandProcessor {
     });
   }
 
-  private async replay(
+  private async findStoredOutcome(
     idempotencyKey: string,
     requestIdentity: RequestIdentity,
-  ): Promise<WalletCommandResult> {
-    const record = await this.waitForStoredRecord(idempotencyKey);
-    if (!record) throw walletErrors.temporarilyUnavailable();
+  ): Promise<CommandOutcome | null> {
+    const record = await this.prisma.idempotencyRecord.findUnique({
+      where: { key: idempotencyKey },
+    });
+    if (!record) return null;
     if (!this.matchesIdentity(record, requestIdentity)) throw walletErrors.idempotencyConflict();
+    return this.decodeStoredOutcome(record);
+  }
+
+  /**
+   * The stored body is this service's own committed response, so it is replayed as written. A record
+   * without one can only exist mid-claim inside an uncommitted transaction, which no other session
+   * can observe; treat the impossible case as transient rather than trusting a partial row.
+   */
+  private decodeStoredOutcome(record: IdempotencyRecord): CommandOutcome {
     if (record.httpStatus === null || record.responseBody === null) {
       throw walletErrors.temporarilyUnavailable();
     }
-    return this.httpResponseMapper.toCommandResult(record.httpStatus, record.responseBody);
-  }
-
-  private async recoverAmbiguousResult(
-    idempotencyKey: string,
-    requestIdentity: RequestIdentity,
-  ): Promise<WalletCommandResult> {
-    let record: IdempotencyRecord | null;
-    try {
-      record = await this.waitForStoredRecord(idempotencyKey);
-    } catch {
+    if (record.httpStatus === Number(HttpStatus.OK)) {
+      return { kind: 'success', body: record.responseBody as unknown as WalletTransactionResponse };
+    }
+    const body = record.responseBody as unknown as WalletErrorBody;
+    if (!this.httpResponseMapper.isWalletErrorCode(body.error)) {
       throw walletErrors.temporarilyUnavailable();
     }
-    if (record) return this.replay(idempotencyKey, requestIdentity);
-    throw walletErrors.temporarilyUnavailable();
+    return {
+      kind: 'rejection',
+      error: new WalletDomainError({ code: body.error, message: body.message }),
+    };
   }
 
   private matchesIdentity(record: IdempotencyRecord, requestIdentity: RequestIdentity): boolean {
@@ -180,21 +199,6 @@ export class WalletCommandProcessor {
       record.currency === requestIdentity.currency &&
       record.requestHash === requestIdentity.requestHash
     );
-  }
-
-  private async findStoredResult(
-    idempotencyKey: string,
-    requestIdentity: RequestIdentity,
-  ): Promise<WalletCommandResult | null> {
-    const record = await this.prisma.idempotencyRecord.findUnique({
-      where: { key: idempotencyKey },
-    });
-    if (!record) return null;
-    if (!this.matchesIdentity(record, requestIdentity)) throw walletErrors.idempotencyConflict();
-    if (record.httpStatus === null || record.responseBody === null) {
-      throw walletErrors.temporarilyUnavailable();
-    }
-    return this.httpResponseMapper.toCommandResult(record.httpStatus, record.responseBody);
   }
 
   private isUniqueClaimConflict(error: unknown): boolean {
@@ -214,29 +218,36 @@ export class WalletCommandProcessor {
     return ['55P03', '40001', '40P01'].includes(String(databaseCode));
   }
 
-  private recordResult(
+  private present(outcome: CommandOutcome): WalletHttpResponse {
+    return outcome.kind === 'success'
+      ? this.httpResponseMapper.presentSuccess(outcome.body)
+      : this.httpResponseMapper.presentError(outcome.error.details);
+  }
+
+  private record(
     requestIdentity: RequestIdentity,
-    result: WalletCommandResult,
-    retryClassification: WalletRetryClassification,
+    outcome: CommandOutcome,
+    resolution: WalletResultResolution,
     startedAt: number,
-  ): void {
-    const transactionId = this.transactionId(result);
+  ): CommandOutcome {
+    const transactionId = outcome.kind === 'success' ? outcome.body.transaction.id : undefined;
     this.operationLogger.record({
       event: 'wallet_operation',
       operation: requestIdentity.operation,
       playerId: requestIdentity.playerId,
-      httpStatus: this.httpResponseMapper.toHttpResponse(result).status,
-      outcome: this.resultCode(result),
+      httpStatus: this.present(outcome).status,
+      resultCode: outcome.kind === 'success' ? 'COMPLETED' : outcome.error.details.code,
       durationMs: Date.now() - startedAt,
       ...(transactionId ? { transactionId } : {}),
-      retryClassification,
+      resolution,
     });
+    return outcome;
   }
 
   private recordFailure(
     requestIdentity: RequestIdentity,
     error: unknown,
-    retryClassification: WalletRetryClassification,
+    resolution: WalletResultResolution,
     startedAt: number,
   ): void {
     const domainError = error instanceof WalletDomainError ? error : null;
@@ -245,15 +256,15 @@ export class WalletCommandProcessor {
       operation: requestIdentity.operation,
       playerId: requestIdentity.playerId,
       httpStatus: domainError
-        ? this.httpResponseMapper.toHttpResponse(walletFailure(domainError)).status
+        ? this.httpResponseMapper.presentError(domainError.details).status
         : 500,
-      outcome: domainError?.details.code ?? 'INTERNAL_ERROR',
+      resultCode: domainError?.details.code ?? 'INTERNAL_ERROR',
       durationMs: Date.now() - startedAt,
-      retryClassification,
+      resolution,
     });
   }
 
-  private failureClassification(error: unknown): WalletRetryClassification {
+  private failureResolution(error: unknown): WalletResultResolution {
     if (error instanceof WalletDomainError && error.details.code === 'IDEMPOTENCY_KEY_CONFLICT') {
       return 'conflict';
     }
@@ -261,26 +272,5 @@ export class WalletCommandProcessor {
       return 'retryable';
     }
     return 'failed';
-  }
-
-  private resultCode(result: WalletCommandResult): string {
-    if (result.kind === 'failure') return result.error.code;
-    return 'COMPLETED';
-  }
-
-  private transactionId(result: WalletCommandResult): string | undefined {
-    if (result.kind === 'failure') return undefined;
-    return result.body.transaction.id;
-  }
-
-  private async waitForStoredRecord(idempotencyKey: string): Promise<IdempotencyRecord | null> {
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-      const record = await this.prisma.idempotencyRecord.findUnique({
-        where: { key: idempotencyKey },
-      });
-      if (record) return record;
-      await new Promise<void>((resolve) => setTimeout(resolve, 5));
-    }
-    return null;
   }
 }

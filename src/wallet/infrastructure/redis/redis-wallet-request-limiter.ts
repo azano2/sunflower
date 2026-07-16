@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
-import { WalletDomainError, walletErrors } from '../../wallet.errors';
+import { walletErrors } from '../../wallet.errors';
 import {
   WalletRequestLimitContext,
   WalletRequestLimiter,
@@ -36,14 +36,16 @@ export class RedisWalletRequestLimiter extends WalletRequestLimiter {
   async assertAllowed(context: WalletRequestLimitContext): Promise<void> {
     if (!this.enabled()) return;
 
+    let result: RateLimitResult;
     try {
-      const result = await this.increment(context);
-      if (this.withinLimits(result)) return;
-      throw walletErrors.rateLimited(this.retryAfterSeconds(result));
-    } catch (error) {
-      if (this.isRateLimitError(error)) throw error;
+      result = await this.increment(context);
+    } catch {
+      // Abuse protection must never become a financial availability dependency.
       this.logger.warn({ event: 'wallet_rate_limit_degraded', outcome: 'fail_open' });
+      return;
     }
+
+    if (!this.withinLimits(result)) throw walletErrors.rateLimited(this.retryAfterSeconds(result));
   }
 
   private async increment(context: WalletRequestLimitContext): Promise<RateLimitResult> {
@@ -95,9 +97,5 @@ export class RedisWalletRequestLimiter extends WalletRequestLimiter {
 
   private windowMilliseconds(): number {
     return positiveIntegerFromEnvironment('WALLET_RATE_LIMIT_WINDOW_MS', 60_000);
-  }
-
-  private isRateLimitError(error: unknown): boolean {
-    return error instanceof WalletDomainError && error.details.code === 'RATE_LIMITED';
   }
 }

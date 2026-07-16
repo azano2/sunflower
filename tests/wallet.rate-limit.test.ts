@@ -149,12 +149,25 @@ describe('Redis wallet rate limiting', () => {
     expect((await deposit(wallet, `window-two-${wallet.playerId}`)).status).toBe(200);
   });
 
-  it('replays a completed idempotent request without consuming exhausted quota', async () => {
+  it('meters a replay like any other request and sheds it once quota is exhausted', async () => {
     process.env.WALLET_RATE_LIMIT_PLAYER_MAX = '1';
     const wallet = await fixture();
     const key = `replay-${wallet.playerId}`;
+    expect((await deposit(wallet, key)).status).toBe(200);
+
+    // A replay is real work arriving over the wire, so it consumes quota and is shed in front of
+    // PostgreSQL. Quota is abuse protection, not a statement about idempotency.
+    const replay = await deposit(wallet, key);
+
+    expect(replay.status).toBe(429);
+    expect(await prisma.transaction.count({ where: { walletId: wallet.walletId } })).toBe(1);
+  });
+
+  it('replays the original response while quota remains', async () => {
+    process.env.WALLET_RATE_LIMIT_PLAYER_MAX = '5';
+    const wallet = await fixture();
+    const key = `replay-within-quota-${wallet.playerId}`;
     const first = await deposit(wallet, key);
-    expect((await deposit(wallet, `limited-${wallet.playerId}`)).status).toBe(429);
 
     const replay = await deposit(wallet, key);
 
@@ -163,8 +176,8 @@ describe('Redis wallet rate limiting', () => {
     expect(await prisma.transaction.count({ where: { walletId: wallet.walletId } })).toBe(1);
   });
 
-  it('returns an idempotency conflict before applying exhausted quota', async () => {
-    process.env.WALLET_RATE_LIMIT_PLAYER_MAX = '1';
+  it('returns an idempotency conflict while quota remains', async () => {
+    process.env.WALLET_RATE_LIMIT_PLAYER_MAX = '5';
     const wallet = await fixture();
     const key = `conflict-${wallet.playerId}`;
     await deposit(wallet, key, 1);
@@ -173,6 +186,19 @@ describe('Redis wallet rate limiting', () => {
 
     expect(response.status).toBe(409);
     expect(response.body.error).toBe('IDEMPOTENCY_KEY_CONFLICT');
+  });
+
+  it('does not meter reads', async () => {
+    process.env.WALLET_RATE_LIMIT_PLAYER_MAX = '1';
+    const wallet = await fixture();
+    expect((await deposit(wallet, `read-scope-${wallet.playerId}`)).status).toBe(200);
+
+    const history = await request(app.getHttpServer())
+      .get(`/players/${wallet.playerId}/wallet/transactions`)
+      .query({ currency: wallet.currency })
+      .set('X-API-Key', 'test-api-key');
+
+    expect(history.status).toBe(200);
   });
 
   it('fails open when Redis is unavailable', async () => {

@@ -1,9 +1,8 @@
 import { Prisma } from '@prisma/client';
-import { PrismaWalletRepository } from '../src/wallet/infrastructure/prisma/prisma-wallet.repository';
+import { appendTransaction, type WalletClient } from '../src/wallet/wallet.queries';
 import { MoneyAmount } from '../src/wallet/wallet.money';
-import type { PrismaService } from '../src/prisma/prisma.service';
 
-describe('PrismaWalletRepository error translation', () => {
+describe('appendTransaction error translation', () => {
   const appendWin = {
     walletId: 'wallet-1',
     type: 'WIN' as const,
@@ -18,18 +17,30 @@ describe('PrismaWalletRepository error translation', () => {
       clientVersion: '6.0.0',
       meta: { target: ['referenceId'] },
     });
-    const repository = repositoryRejecting(conflict);
 
-    await expect(repository.appendTransaction(appendWin)).rejects.toMatchObject({
+    await expect(appendTransaction(clientRejecting(conflict), appendWin)).rejects.toMatchObject({
       details: { code: 'BET_ALREADY_SETTLED' },
+    });
+  });
+
+  it('keeps the driver error as the cause, marking the transaction as already aborted', async () => {
+    const conflict = new Prisma.PrismaClientKnownRequestError('unique conflict', {
+      code: 'P2002',
+      clientVersion: '6.0.0',
+      meta: { target: ['referenceId'] },
+    });
+
+    await expect(appendTransaction(clientRejecting(conflict), appendWin)).rejects.toMatchObject({
+      cause: conflict,
     });
   });
 
   it('propagates an unrelated persistence failure unchanged', async () => {
     const unexpectedFailure = new Error('connection lost');
-    const repository = repositoryRejecting(unexpectedFailure);
 
-    await expect(repository.appendTransaction(appendWin)).rejects.toBe(unexpectedFailure);
+    await expect(appendTransaction(clientRejecting(unexpectedFailure), appendWin)).rejects.toBe(
+      unexpectedFailure,
+    );
   });
 
   it('does not translate a different unique conflict', async () => {
@@ -38,15 +49,15 @@ describe('PrismaWalletRepository error translation', () => {
       clientVersion: '6.0.0',
       meta: { target: ['idempotencyKey'] },
     });
-    const repository = repositoryRejecting(otherConflict);
 
-    await expect(repository.appendTransaction(appendWin)).rejects.toBe(otherConflict);
+    await expect(appendTransaction(clientRejecting(otherConflict), appendWin)).rejects.toBe(
+      otherConflict,
+    );
   });
 });
 
-function repositoryRejecting(error: Error): PrismaWalletRepository {
-  const client = {
+function clientRejecting(error: Error): WalletClient {
+  return {
     transaction: { create: jest.fn().mockRejectedValue(error) },
-  } as unknown as PrismaService;
-  return new PrismaWalletRepository(client);
+  } as unknown as WalletClient;
 }

@@ -6,18 +6,16 @@ import { WalletCommandService } from './wallet-command.service';
 import { WalletRequestLimiter } from './ports/wallet-request-limiter';
 import { RedisConnection } from './infrastructure/redis/redis-connection';
 import { RedisWalletRequestLimiter } from './infrastructure/redis/redis-wallet-request-limiter';
-import { WalletRepository } from './ports/wallet-repository';
-import { PrismaWalletRepository } from './infrastructure/prisma/prisma-wallet.repository';
 import { WalletHttpResponseMapper } from './wallet-http-response.mapper';
 import { WalletQueryService } from './wallet-query.service';
+import { WalletRateLimitGuard } from './wallet-rate-limit.guard';
 
 @Module({
   controllers: [WalletController],
   providers: [
     RedisConnection,
     { provide: WalletRequestLimiter, useClass: RedisWalletRequestLimiter },
-    PrismaWalletRepository,
-    { provide: WalletRepository, useExisting: PrismaWalletRepository },
+    WalletRateLimitGuard,
     WalletOperationLogger,
     WalletCommandProcessor,
     WalletHttpResponseMapper,

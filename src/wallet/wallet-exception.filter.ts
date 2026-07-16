@@ -7,7 +7,6 @@ import {
   Logger,
 } from '@nestjs/common';
 import { WalletDomainError } from './wallet.errors';
-import { walletFailure } from './wallet-operation-results';
 import { WalletHttpResponseMapper } from './wallet-http-response.mapper';
 
 interface ErrorEnvelope {
@@ -43,7 +42,7 @@ export class WalletExceptionFilter implements ExceptionFilter {
 
   private map(exception: unknown): ErrorMapping {
     if (exception instanceof WalletDomainError) {
-      const response = this.httpResponseMapper.toHttpResponse(walletFailure(exception));
+      const response = this.httpResponseMapper.presentError(exception.details);
       return {
         status: response.status,
         body: response.body as ErrorEnvelope,

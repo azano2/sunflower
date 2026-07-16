@@ -10,10 +10,10 @@ describe('WalletOperationLogger', () => {
       operation: 'DEPOSIT' as const,
       playerId: 'player-1',
       httpStatus: 200,
-      outcome: 'COMPLETED',
+      resultCode: 'COMPLETED',
       durationMs: 12,
       transactionId: 'transaction-1',
-      retryClassification: 'executed' as const,
+      resolution: 'executed' as const,
     };
 
     logger.record(record);

@@ -1,7 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
 import type { WalletOperation } from './wallet.types';
 
-export type WalletRetryClassification =
+/** How the returned result was arrived at, not whether the caller should retry. */
+export type WalletResultResolution =
   'executed' | 'replayed' | 'recovered' | 'conflict' | 'retryable' | 'failed';
 
 export interface WalletOperationLogRecord {
@@ -9,9 +10,9 @@ export interface WalletOperationLogRecord {
   operation: WalletOperation;
   playerId: string;
   httpStatus: number;
-  outcome: string;
+  resultCode: string;
   durationMs: number;
-  retryClassification: WalletRetryClassification;
+  resolution: WalletResultResolution;
   transactionId?: string;
 }
 

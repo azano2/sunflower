@@ -1,13 +1,10 @@
 import type { Decimal } from 'decimal.js';
-import type { WalletDomainError } from './wallet.errors';
 import type {
   BalanceResponse,
   HistoryResponse,
-  WalletCommandResult,
-  WalletFailure,
-  WalletQueryResult,
   TransactionStatus,
   TransactionType,
+  WalletTransactionResponse,
 } from './wallet.types';
 import { formatMoney } from './wallet.money';
 
@@ -23,32 +20,29 @@ interface HistoryTransaction extends TransactionRecord {
   createdAt: Date;
 }
 
-export function walletTransactionSuccess(
+export function presentTransaction(
   transaction: TransactionRecord,
   balance: Decimal,
-): WalletCommandResult {
+): WalletTransactionResponse {
   return {
-    kind: 'success',
-    body: {
-      transaction: {
-        id: transaction.id,
-        type: transaction.type,
-        amount: formatMoney(transaction.amount),
-        status: transaction.status,
-        ...(transaction.referenceId ? { referenceId: transaction.referenceId } : {}),
-      },
-      balance: formatMoney(balance),
+    transaction: {
+      id: transaction.id,
+      type: transaction.type,
+      amount: formatMoney(transaction.amount),
+      status: transaction.status,
+      ...(transaction.referenceId ? { referenceId: transaction.referenceId } : {}),
     },
+    balance: formatMoney(balance),
   };
 }
 
-export function transactionHistorySuccess(
+export function presentHistory(
   transactions: HistoryTransaction[],
   page: number,
   limit: number,
   total: number,
-): WalletQueryResult {
-  const body: HistoryResponse = {
+): HistoryResponse {
+  return {
     transactions: transactions.map((transaction) => ({
       id: transaction.id,
       type: transaction.type,
@@ -59,14 +53,8 @@ export function transactionHistorySuccess(
     })),
     pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
   };
-  return { kind: 'success', body };
 }
 
-export function walletFailure(error: WalletDomainError): WalletFailure {
-  return { kind: 'failure', error: error.details };
-}
-
-export function walletBalanceSuccess(currency: string, balance: string): WalletQueryResult {
-  const body: BalanceResponse = { currency, balance };
-  return { kind: 'success', body };
+export function presentBalance(currency: string, balance: string): BalanceResponse {
+  return { currency, balance };
 }

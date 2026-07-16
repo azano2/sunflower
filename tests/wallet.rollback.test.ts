@@ -219,6 +219,41 @@ describe('compensating rollback', () => {
     });
   });
 
+  // The mirror of the test above. A rolled-back bet keeps status COMPLETED by design, so nothing on
+  // the bet row itself marks it void; only the referencing ROLLBACK entry does. Settling it anyway
+  // would refund the stake and pay the win.
+  it('refuses to settle a bet that has already been rolled back', async () => {
+    const wallet = await fixture();
+    const bet = await postCommand(
+      wallet,
+      'bet',
+      { amount: 10, currency: wallet.currency, gameId: 'voided-game' },
+      `voided-bet-${wallet.playerId}`,
+    );
+    const reversal = await rollback(
+      wallet,
+      bet.body.transaction.id,
+      `voided-bet-rollback-${wallet.playerId}`,
+    );
+    expect(reversal.status).toBe(200);
+
+    const response = await postCommand(
+      wallet,
+      'win',
+      { amount: 20, currency: wallet.currency, betTransactionId: bet.body.transaction.id },
+      `voided-bet-win-${wallet.playerId}`,
+    );
+
+    expect(response.status).toBe(400);
+    expect(response.body).toEqual({
+      error: 'BET_ALREADY_SETTLED',
+      message: 'The referenced bet was rolled back and cannot be settled',
+    });
+    // The stake came back and nothing else moved: the refund is not topped up by a payout.
+    expect((await walletReconciliation(prisma, wallet)).storedBalance).toBe('100.00');
+    expect(await prisma.transaction.count({ where: { walletId: wallet.walletId, type: 'WIN' } })).toBe(0);
+  });
+
   it('rejects reversal of a credit when its funds have already been spent', async () => {
     const wallet = await fixture();
     const deposit = await createTransaction(wallet, 'DEPOSIT');

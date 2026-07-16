@@ -51,6 +51,16 @@ export const walletErrors = {
       },
       cause === undefined ? undefined : { cause },
     ),
+  /**
+   * A rolled-back bet is void: its stake is already refunded, so settling it would pay twice. The
+   * supplied contract gives `win` only BET_NOT_FOUND and BET_ALREADY_SETTLED, and this is the
+   * "reached a terminal outcome" case, so it reuses that code with an accurate message.
+   */
+  betVoidedByRollback: () =>
+    new WalletDomainError({
+      code: 'BET_ALREADY_SETTLED',
+      message: 'The referenced bet was rolled back and cannot be settled',
+    }),
   transactionNotFound: () =>
     new WalletDomainError({
       code: 'TRANSACTION_NOT_FOUND',

@@ -1,5 +1,3 @@
-import type { WalletErrorDetails } from './wallet.errors';
-
 export type WalletOperation = 'DEPOSIT' | 'WITHDRAWAL' | 'BET' | 'WIN' | 'ROLLBACK';
 export type TransactionType = WalletOperation;
 export type TransactionStatus = 'COMPLETED' | 'ROLLED_BACK';
@@ -25,20 +23,6 @@ export interface WalletTransactionResponse {
 export type WalletSuccessBody = WalletTransactionResponse | HistoryResponse | BalanceResponse;
 export type WalletResponseBody = WalletSuccessBody | WalletErrorBody;
 
-interface WalletSuccess<TBody extends WalletSuccessBody> {
-  kind: 'success';
-  body: TBody;
-}
-
-export interface WalletFailure {
-  kind: 'failure';
-  error: WalletErrorDetails;
-}
-
-export type WalletCommandResult = WalletSuccess<WalletTransactionResponse> | WalletFailure;
-export type WalletQueryResult = WalletSuccess<HistoryResponse | BalanceResponse> | WalletFailure;
-export type WalletRequestResult = WalletCommandResult | WalletQueryResult;
-
 export interface RequestIdentity {
   operation: WalletOperation;
   playerId: string;
@@ -49,7 +33,6 @@ export interface RequestIdentity {
 interface WalletCommand {
   playerId: string;
   idempotencyKey: string;
-  clientIp?: string;
 }
 
 interface AmountCommand extends WalletCommand {

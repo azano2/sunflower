@@ -14,13 +14,17 @@ decisions and scale trade-offs are in [DESIGN.md](DESIGN.md).
 - Conditional debit SQL that prevents negative balances under concurrent requests and across app instances.
 - Durable replay of the original success or domain rejection for an exact duplicate request.
 - Conflict detection when an idempotency key is reused for a different operation or payload.
-- One completed win per bet and one completed rollback per original transaction, enforced in PostgreSQL.
+- One completed win per bet and one completed rollback per original transaction, enforced in PostgreSQL,
+  and a bet that is never both settled and reversed.
 - Bonus rollback, authoritative balance, and Redis-backed rate-limit endpoints.
 - Stable error envelopes, fixed two-decimal money responses, structured operation logs, and graceful Redis degradation.
 
-Redis is deliberately not used as a balance cache. A cache-aside implementation can repopulate an
-older value after a command commits; an indexed PostgreSQL lookup is simpler and provides honest
-read-after-write behavior at this assignment's scale. Redis remains optional and fail-open for rate limiting.
+The assignment's Redis balance-caching bonus was evaluated and declined on correctness grounds, not
+skipped. A balance is the value that must not be stale, and cache-aside cannot promise that: a stalled
+reader can repopulate a value a commit has already superseded, and invalidation failure adds a second
+stale path. What it buys is one indexed primary-key lookup PostgreSQL already serves in well under a
+millisecond, so `GET /balance` reads the wallet row directly and read-after-write is honest. Redis is
+still used — fail-open — for rate limiting. The full reasoning is in [DESIGN.md](DESIGN.md).
 
 ## Clean setup
 
@@ -100,26 +104,38 @@ Errors use one shape:
 ```
 
 An exact replay returns the stored status and body without another effect. Reusing the key with a
-different request returns `409 IDEMPOTENCY_KEY_CONFLICT`. A rate-limited request returns `429` with
-the same error shape and a `Retry-After` header.
+different request returns `409 IDEMPOTENCY_KEY_CONFLICT`; the key namespace is global, so this also
+applies to a key reused across two players. A rate-limited request returns `429` with the same error
+shape and a `Retry-After` header.
+
+Rate limiting applies to the five mutating routes only — reads are not metered. The limiter runs
+before any database work, so a replay or a `409` consumes quota like any other request: it is real
+work arriving over the wire, and a limiter that ran after replay resolution would protect nothing.
 
 ## Correctness model
 
 ```mermaid
 flowchart LR
-  HTTP[WalletController] --> Service[WalletCommandService]
+  Client --> Guards[API key + rate limit + validation]
+  Guards --> HTTP[WalletController]
+  HTTP --> Service[WalletCommandService]
   Service --> Processor[WalletCommandProcessor]
-  Processor --> Repository[PrismaWalletRepository]
-  Repository --> DB[(PostgreSQL)]
+  Processor --> Queries[wallet.queries]
+  Queries --> DB[(PostgreSQL)]
   HTTP --> Query[WalletQueryService]
-  Query --> Repository
+  Query --> Queries
+  Guards -. quota check .-> Redis[(Redis)]
 ```
 
+- `WalletRateLimitGuard` sheds abusive traffic before any database work.
 - `WalletController` owns validated transport input and HTTP presentation.
 - `WalletCommandService` owns command intent, eligibility, and financial policy.
 - `WalletCommandProcessor` owns the bounded transaction, idempotency state, and replay ordering.
-- `PrismaWalletRepository` owns conditional SQL, row locks, ledger writes, and known database conflicts.
+- `wallet.queries` owns conditional SQL, row locks, ledger writes, and known database conflicts. Its
+  functions take their client first, so the processor passes its transaction and a reader passes the
+  pooled service.
 - `WalletQueryService` owns authoritative balance and history reads.
+- `WalletExceptionFilter` is the only place an error becomes an HTTP response.
 
 The critical debit is one PostgreSQL statement:
 
@@ -164,7 +180,9 @@ npm test -- --coverage
 ```
 
 The focused scripts are conveniences; `npm test` runs the complete suite. `test:redis-off` proves
-that financial correctness and authoritative balance reads do not depend on Redis.
+that financial correctness and authoritative balance reads do not depend on Redis. `test:diagnose`
+adds `--detectOpenHandles`; because it also changes test timing, it is worth running as a second
+opinion on the concurrency suite rather than only as a leak check.
 
 ## Configuration
 
@@ -189,7 +207,9 @@ Never use the development database for destructive experiments. `.env` is ignore
 - JSON numeric amounts are retained for contract compatibility, but the public maximum is narrower
   than `DECIMAL(18,2)` so accepted cents are not silently rounded by JavaScript.
 - PostgreSQL remains the only financial authority. Redis failure cannot authorize or block a wallet effect.
-- The service uses explicit methods and one repository port; it does not add CQRS, a command bus,
-  distributed locks, queues, or speculative microservices.
+- Persistence is a module of client-first functions rather than a repository port. One implementation
+  did not earn an interface, and the port's own main consumer had to bypass it to get a
+  transaction-scoped client. The service does not add CQRS, a command bus, distributed locks, queues,
+  or speculative microservices. [DESIGN.md](DESIGN.md) records what was rejected and why.
 - At higher scale, ledger partitioning, read replicas for history, an outbox for downstream events,
   and a separately designed versioned cache would be considered only with measured need. See [DESIGN.md](DESIGN.md).

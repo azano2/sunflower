@@ -4,13 +4,12 @@ import request from 'supertest';
 import { createRequestIdentity } from '../src/wallet/idempotency';
 import { WalletCommandProcessor } from '../src/wallet/wallet-command.processor';
 import { WalletOperationLogger } from '../src/wallet/wallet-operation.logger';
-import { WalletRequestLimiter } from '../src/wallet/ports/wallet-request-limiter';
 import { MoneyAmount } from '../src/wallet/wallet.money';
-import { WalletDomainError } from '../src/wallet/wallet.errors';
+import { creditBalance } from '../src/wallet/wallet.queries';
+import { walletErrors, WalletDomainError } from '../src/wallet/wallet.errors';
 import { WalletCommandService } from '../src/wallet/wallet-command.service';
-import { PrismaWalletRepository } from '../src/wallet/infrastructure/prisma/prisma-wallet.repository';
 import { WalletHttpResponseMapper } from '../src/wallet/wallet-http-response.mapper';
-import type { WalletCommandResult } from '../src/wallet/wallet.types';
+import type { WalletTransactionResponse } from '../src/wallet/wallet.types';
 import { PrismaService } from '../src/prisma/prisma.service';
 import {
   assertWalletReconciled,
@@ -24,44 +23,26 @@ const prisma = new PrismaService();
 const operationLogger = {
   record: jest.fn(),
 } as unknown as WalletOperationLogger;
-const rateLimiter = {
-  assertAllowed: jest.fn().mockResolvedValue(undefined),
-} as unknown as WalletRequestLimiter;
-const repository = new PrismaWalletRepository(prisma);
 const commandProcessor = new WalletCommandProcessor(
   prisma,
   operationLogger,
-  rateLimiter,
-  repository,
   new WalletHttpResponseMapper(),
 );
-const walletCommands = new WalletCommandService(
-  repository,
-  commandProcessor,
-);
+const walletCommands = new WalletCommandService(prisma, commandProcessor);
 const fixtures: WalletFixture[] = [];
 let app: INestApplication;
 
-const success: WalletCommandResult = {
-  kind: 'success',
-  body: {
-    transaction: {
-      id: 'transaction-1',
-      type: 'DEPOSIT',
-      amount: '10.00',
-      status: 'COMPLETED',
-    },
-    balance: '1010.00',
+const success: WalletTransactionResponse = {
+  transaction: {
+    id: 'transaction-1',
+    type: 'DEPOSIT',
+    amount: '10.00',
+    status: 'COMPLETED',
   },
+  balance: '1010.00',
 };
 
-const rejected: WalletCommandResult = {
-  kind: 'failure',
-  error: {
-    code: 'INSUFFICIENT_BALANCE',
-    message: 'Wallet balance is insufficient for this operation',
-  },
-};
+const rejected = walletErrors.insufficientBalance();
 
 beforeAll(async () => {
   await prisma.$connect();
@@ -101,7 +82,7 @@ describe('idempotent transaction execution', () => {
     const wallet = await fixture();
     const key = `claim-${randomUUID()}`;
 
-    const result = await commandProcessor.process(
+    const result = await commandProcessor.execute(
       key,
       identity(wallet.playerId),
       async () => success,
@@ -112,17 +93,17 @@ describe('idempotent transaction execution', () => {
     expect(stored).toMatchObject({
       status: 'COMPLETED',
       httpStatus: 200,
-      responseBody: success.body,
+      responseBody: success,
     });
     expect(operationLogger.record).toHaveBeenCalledWith({
       event: 'wallet_operation',
       operation: 'DEPOSIT',
       playerId: wallet.playerId,
       httpStatus: 200,
-      outcome: 'COMPLETED',
+      resultCode: 'COMPLETED',
       durationMs: expect.any(Number),
       transactionId: 'transaction-1',
-      retryClassification: 'executed',
+      resolution: 'executed',
     });
     expect(JSON.stringify((operationLogger.record as jest.Mock).mock.calls)).not.toContain(key);
   });
@@ -130,47 +111,43 @@ describe('idempotent transaction execution', () => {
   it('stores deterministic domain rejection for exact replay', async () => {
     const wallet = await fixture();
     const key = `rejection-${randomUUID()}`;
+    const reject = () => Promise.reject(walletErrors.insufficientBalance());
 
-    const first = await commandProcessor.process(
-      key,
-      identity(wallet.playerId),
-      async () => rejected,
-    );
+    await expect(
+      commandProcessor.execute(key, identity(wallet.playerId), reject),
+    ).rejects.toMatchObject({ details: { code: 'INSUFFICIENT_BALANCE' } });
+
     const secondWork = jest.fn(async () => success);
-    const second = await commandProcessor.process(
-      key,
-      identity(wallet.playerId),
-      secondWork,
-    );
+    await expect(
+      commandProcessor.execute(key, identity(wallet.playerId), secondWork),
+    ).rejects.toMatchObject({ details: { code: 'INSUFFICIENT_BALANCE' } });
     const stored = await prisma.idempotencyRecord.findUnique({ where: { key } });
 
-    expect(first).toEqual(rejected);
-    expect(second).toEqual(rejected);
     expect(secondWork).not.toHaveBeenCalled();
     expect(stored).toMatchObject({
       status: 'REJECTED',
       httpStatus: 400,
       responseBody: {
-        error: rejected.kind === 'failure' ? rejected.error.code : undefined,
-        message: rejected.kind === 'failure' ? rejected.error.message : undefined,
+        error: rejected.details.code,
+        message: rejected.details.message,
       },
     });
     expect(operationLogger.record).toHaveBeenCalledWith(
-      expect.objectContaining({ retryClassification: 'replayed' }),
+      expect.objectContaining({ resolution: 'replayed' }),
     );
   });
 
   it('returns a conflict when a completed key is bound to a changed payload', async () => {
     const wallet = await fixture();
     const key = `conflict-${randomUUID()}`;
-    await commandProcessor.process(
+    await commandProcessor.execute(
       key,
       identity(wallet.playerId),
       async () => success,
     );
 
     await expect(
-      commandProcessor.process(
+      commandProcessor.execute(
         key,
         identity(wallet.playerId, 11),
         async () => success,
@@ -181,8 +158,8 @@ describe('idempotent transaction execution', () => {
     expect(operationLogger.record).toHaveBeenCalledWith(
       expect.objectContaining({
         httpStatus: 409,
-        outcome: 'IDEMPOTENCY_KEY_CONFLICT',
-        retryClassification: 'conflict',
+        resultCode: 'IDEMPOTENCY_KEY_CONFLICT',
+        resolution: 'conflict',
       }),
     );
   });
@@ -192,11 +169,11 @@ describe('idempotent transaction execution', () => {
     const key = `rollback-${randomUUID()}`;
 
     await expect(
-      commandProcessor.process(
+      commandProcessor.execute(
         key,
         identity(wallet.playerId),
-        async (transactionRepository) => {
-          await transactionRepository.creditBalance(wallet.walletId, MoneyAmount.from(10));
+        async (client) => {
+          await creditBalance(client, wallet.walletId, MoneyAmount.from(10));
           throw new Error('injected infrastructure failure');
         },
       ),
@@ -232,17 +209,20 @@ describe('idempotent HTTP commands', () => {
     expect(await prisma.transaction.count({ where: { walletId: wallet.walletId } })).toBe(1);
   });
 
-  it('rejects a malformed stored outcome as temporarily unavailable', async () => {
+  it('replays a stored rejection without re-running the command', async () => {
     const wallet = await fixture();
-    const key = `malformed-outcome-${randomUUID()}`;
+    const key = `stored-rejection-${randomUUID()}`;
     const requestIdentity = identity(wallet.playerId);
     await prisma.idempotencyRecord.create({
       data: {
         key,
         ...requestIdentity,
-        status: 'COMPLETED',
-        httpStatus: 200,
-        responseBody: { unexpected: true },
+        status: 'REJECTED',
+        httpStatus: 400,
+        responseBody: {
+          error: 'INSUFFICIENT_BALANCE',
+          message: 'Wallet balance is insufficient for this operation',
+        },
         completedAt: new Date(),
       },
     });
@@ -253,10 +233,10 @@ describe('idempotent HTTP commands', () => {
       .set('X-Idempotency-Key', key)
       .send({ amount: 10, currency: wallet.currency });
 
-    expect(response.status).toBe(503);
+    expect(response.status).toBe(400);
     expect(response.body).toEqual({
-      error: 'TEMPORARY_UNAVAILABLE',
-      message: 'Wallet service is temporarily unavailable',
+      error: 'INSUFFICIENT_BALANCE',
+      message: 'Wallet balance is insufficient for this operation',
     });
     expect(await prisma.transaction.count({ where: { walletId: wallet.walletId } })).toBe(0);
   });
@@ -312,6 +292,50 @@ describe('idempotent HTTP commands', () => {
     expect(responses.every((response) => response.status === 200)).toBe(true);
     expect(new Set(responses.map((response) => response.body.transaction.id)).size).toBe(1);
     expect(await prisma.transaction.count({ where: { walletId: wallet.walletId } })).toBe(1);
+  });
+
+  it('scopes an idempotency key globally, not per player', async () => {
+    const first = await fixture();
+    const second = await fixture();
+    const key = `shared-key-${randomUUID()}`;
+    const send = (wallet: WalletFixture) =>
+      request(app.getHttpServer())
+        .post(`/players/${wallet.playerId}/wallet/deposit`)
+        .set('X-API-Key', 'test-api-key')
+        .set('X-Idempotency-Key', key)
+        .send({ amount: 10, currency: wallet.currency });
+
+    expect((await send(first)).status).toBe(200);
+    const collision = await send(second);
+
+    // The key is a primary key, so its namespace is the service. A second player reusing it is a
+    // conflict rather than a separate command: refusing beats guessing which player meant what.
+    expect(collision.status).toBe(409);
+    expect(collision.body.error).toBe('IDEMPOTENCY_KEY_CONFLICT');
+    expect(await prisma.transaction.count({ where: { walletId: second.walletId } })).toBe(0);
+  });
+
+  it('binds a rejected win to its key so the rejection replays', async () => {
+    const wallet = await fixture();
+    const key = `rejected-win-${randomUUID()}`;
+    const attempt = () =>
+      walletCommands.win({
+        operation: 'WIN',
+        playerId: wallet.playerId,
+        currency: wallet.currency,
+        amount: 10,
+        betTransactionId: 'missing-bet',
+        idempotencyKey: key,
+      });
+
+    // BET_NOT_FOUND is raised by application logic, so its transaction stays healthy and stores the
+    // rejection inline. (The constraint-raised path, which aborts its own transaction and must be
+    // re-stored in a fresh one, is covered at the unit level in wallet.queries.unit.test.ts.)
+    await expect(attempt()).rejects.toMatchObject({ details: { code: 'BET_NOT_FOUND' } });
+    await expect(attempt()).rejects.toMatchObject({ details: { code: 'BET_NOT_FOUND' } });
+
+    const stored = await prisma.idempotencyRecord.findUnique({ where: { key } });
+    expect(stored).toMatchObject({ status: 'REJECTED', httpStatus: 404 });
   });
 
   it('returns 409 when an HTTP key is reused with a changed amount', async () => {
@@ -412,6 +436,6 @@ describe('idempotent HTTP commands', () => {
       amount: 5,
       idempotencyKey: key,
     });
-    expect(retry.kind).toBe('success');
+    expect(retry.transaction.type).toBe('WITHDRAWAL');
   });
 });

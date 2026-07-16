@@ -218,4 +218,71 @@ describe('two-instance wallet concurrency', () => {
       await Promise.all(apps.map((app) => app.close()));
     }
   });
+
+  // Win and rollback both take Transaction -> Wallet; deposit/withdraw/bet take Wallet -> INSERT,
+  // and an INSERT locks no existing ledger row. The orders therefore cannot form a cycle. These two
+  // tests exercise the claim rather than leaving it as prose in DESIGN.md.
+  it('settles or reverses a contested bet exactly once without deadlocking', async () => {
+    const wallet = await fixture('100.00');
+    const setupApp = await createTestApplication();
+    const bet = await request(setupApp.getHttpServer())
+      .post(`/players/${wallet.playerId}/wallet/bet`)
+      .set('X-API-Key', 'test-api-key')
+      .set('X-Idempotency-Key', `contested-bet-${wallet.playerId}`)
+      .send({ amount: 10, currency: wallet.currency, gameId: 'contested-game' });
+    await setupApp.close();
+    expect(bet.status).toBe(200);
+
+    const apps = await concurrentApplications(2);
+    try {
+      const [win, rollback] = await Promise.all([
+        request(apps[0].getHttpServer())
+          .post(`/players/${wallet.playerId}/wallet/win`)
+          .set('X-API-Key', 'test-api-key')
+          .set('X-Idempotency-Key', `contested-win-${wallet.playerId}`)
+          .send({ amount: 20, currency: wallet.currency, betTransactionId: bet.body.transaction.id }),
+        request(apps[1].getHttpServer())
+          .post(`/players/${wallet.playerId}/wallet/rollback/${bet.body.transaction.id}`)
+          .set('X-API-Key', 'test-api-key')
+          .set('X-Idempotency-Key', `contested-rollback-${wallet.playerId}`),
+      ]);
+
+      // Whichever lands first, the other must be refused on business grounds, never by a deadlock.
+      expect([win.status, rollback.status].sort()).toEqual([200, 400]);
+      expect([500, 503]).not.toContain(win.status);
+      expect([500, 503]).not.toContain(rollback.status);
+      await assertWalletReconciled(probe, wallet);
+    } finally {
+      await Promise.all(apps.map((app) => app.close()));
+    }
+  });
+
+  it('does not cycle when a rollback and a debit contend for one wallet', async () => {
+    const wallet = await fixture('100.00');
+    const setupApp = await createTestApplication();
+    const deposit = await request(setupApp.getHttpServer())
+      .post(`/players/${wallet.playerId}/wallet/deposit`)
+      .set('X-API-Key', 'test-api-key')
+      .set('X-Idempotency-Key', `cycle-deposit-${wallet.playerId}`)
+      .send({ amount: 50, currency: wallet.currency });
+    await setupApp.close();
+    expect(deposit.status).toBe(200);
+
+    const apps = await concurrentApplications(2);
+    try {
+      const [reversal, withdrawal] = await Promise.all([
+        request(apps[0].getHttpServer())
+          .post(`/players/${wallet.playerId}/wallet/rollback/${deposit.body.transaction.id}`)
+          .set('X-API-Key', 'test-api-key')
+          .set('X-Idempotency-Key', `cycle-rollback-${wallet.playerId}`),
+        debit(apps[1], wallet, 10, `cycle-debit-${wallet.playerId}`),
+      ]);
+
+      expect([500, 503]).not.toContain(reversal.status);
+      expect([500, 503]).not.toContain(withdrawal.status);
+      await assertWalletReconciled(probe, wallet);
+    } finally {
+      await Promise.all(apps.map((app) => app.close()));
+    }
+  });
 });

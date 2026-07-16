@@ -268,7 +268,7 @@ describe('shared wallet route contracts', () => {
     expect(await prisma.transaction.count({ where: { walletId: wallet.walletId } })).toBe(0);
   });
 
-  it('returns the authoritative balance when Redis is unavailable', async () => {
+  it('serves authoritative reads when Redis is unavailable', async () => {
     const previousUrl = process.env.REDIS_URL;
     process.env.REDIS_URL = 'redis://127.0.0.1:6399';
     const outageApp = await createTestApplication();
@@ -278,15 +278,12 @@ describe('shared wallet route contracts', () => {
 
     try {
       const response = await request(outageApp.getHttpServer())
-        .get(`/players/${wallet.playerId}/wallet/balance`)
+        .get(`/players/${wallet.playerId}/wallet/transactions`)
         .query({ currency: wallet.currency })
         .set('X-API-Key', apiKey);
 
       expect(response.status).toBe(200);
-      expect(response.body).toEqual({
-        currency: wallet.currency,
-        balance: wallet.openingBalance,
-      });
+      expect(response.body.pagination).toEqual({ page: 1, limit: 20, total: 0, totalPages: 0 });
     } finally {
       await outageApp.close();
     }
