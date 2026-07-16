@@ -1,5 +1,5 @@
 import { registerDecorator, type ValidationOptions } from 'class-validator';
-import { isValidMoneyAmount } from '../wallet.money';
+import { isValidMoneyAmount, MONEY_AMOUNT_VALIDATION_MESSAGE } from '../wallet.money';
 
 export function IsMoneyAmount(validationOptions?: ValidationOptions): PropertyDecorator {
   return (target, propertyKey) => {
@@ -8,8 +8,7 @@ export function IsMoneyAmount(validationOptions?: ValidationOptions): PropertyDe
       target: target.constructor,
       propertyName: propertyKey.toString(),
       options: {
-        message:
-          'amount must be positive, finite, within range, and have at most two decimal places',
+        message: MONEY_AMOUNT_VALIDATION_MESSAGE,
         ...validationOptions,
       },
       validator: { validate: isValidMoneyAmount },

@@ -2,6 +2,9 @@ import { ArgumentsHost, BadRequestException, HttpStatus } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { walletErrors } from '../src/wallet/wallet.errors';
 import { WalletExceptionFilter } from '../src/wallet/wallet-exception.filter';
+import { WalletHttpResponseMapper } from '../src/wallet/wallet-http-response.mapper';
+
+const filter = new WalletExceptionFilter(new WalletHttpResponseMapper());
 
 function responseHarness() {
   const json = jest.fn();
@@ -16,7 +19,7 @@ function responseHarness() {
 describe('WalletExceptionFilter', () => {
   it('maps domain errors to their stable envelope', () => {
     const harness = responseHarness();
-    new WalletExceptionFilter().catch(walletErrors.betNotFound(), harness.host);
+    filter.catch(walletErrors.betNotFound(), harness.host);
 
     expect(harness.status).toHaveBeenCalledWith(404);
     expect(harness.json).toHaveBeenCalledWith({
@@ -28,7 +31,7 @@ describe('WalletExceptionFilter', () => {
   it('preserves standardized framework validation errors', () => {
     const harness = responseHarness();
     const error = new BadRequestException({ error: 'VALIDATION_ERROR', message: 'Invalid amount' });
-    new WalletExceptionFilter().catch(error, harness.host);
+    filter.catch(error, harness.host);
 
     expect(harness.status).toHaveBeenCalledWith(400);
     expect(harness.json).toHaveBeenCalledWith({
@@ -39,7 +42,7 @@ describe('WalletExceptionFilter', () => {
 
   it('preserves a safe message from standard framework errors', () => {
     const harness = responseHarness();
-    new WalletExceptionFilter().catch(new BadRequestException('Invalid request'), harness.host);
+    filter.catch(new BadRequestException('Invalid request'), harness.host);
 
     expect(harness.status).toHaveBeenCalledWith(400);
     expect(harness.json).toHaveBeenCalledWith({
@@ -50,7 +53,7 @@ describe('WalletExceptionFilter', () => {
 
   it('sets retry metadata supplied by a domain error', () => {
     const harness = responseHarness();
-    new WalletExceptionFilter().catch(walletErrors.rateLimited(3), harness.host);
+    filter.catch(walletErrors.rateLimited(3), harness.host);
 
     expect(harness.setHeader).toHaveBeenCalledWith('Retry-After', '3');
   });
@@ -61,7 +64,7 @@ describe('WalletExceptionFilter', () => {
       code: 'P2034',
       clientVersion: '6.19.2',
     });
-    new WalletExceptionFilter().catch(error, harness.host);
+    filter.catch(error, harness.host);
 
     expect(harness.status).toHaveBeenCalledWith(HttpStatus.SERVICE_UNAVAILABLE);
     expect(harness.json).toHaveBeenCalledWith({
@@ -78,7 +81,7 @@ describe('WalletExceptionFilter', () => {
     new Error('secret unexpected detail'),
   ])('redacts internal details from %p', (error) => {
     const harness = responseHarness();
-    new WalletExceptionFilter().catch(error, harness.host);
+    filter.catch(error, harness.host);
 
     expect(harness.status).toHaveBeenCalledWith(500);
     expect(harness.json).toHaveBeenCalledWith({

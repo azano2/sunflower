@@ -13,6 +13,12 @@ interface WalletFixtureOptions {
   currency?: string;
 }
 
+export interface WalletDurableState {
+  balance: string;
+  idempotencyCount: number;
+  transactionCount: number;
+}
+
 export async function connectTestDatabase(): Promise<PrismaClient> {
   const prisma = new PrismaClient();
   await prisma.$connect();
@@ -98,4 +104,36 @@ export async function assertWalletReconciled(
       `Wallet ${fixture.walletId} is not reconciled: stored ${reconciliation.storedBalance}, ledger ${reconciliation.ledgerBalance}`,
     );
   }
+}
+
+export async function walletDurableState(
+  prisma: PrismaClient,
+  fixture: WalletFixture,
+  idempotencyKey?: string,
+): Promise<WalletDurableState> {
+  const [wallet, transactionCount, idempotencyCount] = await Promise.all([
+    prisma.wallet.findUniqueOrThrow({ where: { id: fixture.walletId } }),
+    prisma.transaction.count({ where: { walletId: fixture.walletId } }),
+    prisma.idempotencyRecord.count({
+      where: {
+        playerId: fixture.playerId,
+        ...(idempotencyKey ? { key: idempotencyKey } : {}),
+      },
+    }),
+  ]);
+
+  return {
+    balance: wallet.balance.toFixed(2),
+    idempotencyCount,
+    transactionCount,
+  };
+}
+
+export async function expectWalletDurableState(
+  prisma: PrismaClient,
+  fixture: WalletFixture,
+  expected: WalletDurableState,
+  idempotencyKey?: string,
+): Promise<void> {
+  expect(await walletDurableState(prisma, fixture, idempotencyKey)).toEqual(expected);
 }

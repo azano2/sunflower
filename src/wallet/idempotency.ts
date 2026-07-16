@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
-import type { WalletOperation } from '@prisma/client';
 import type { MoneyAmount } from './wallet.money';
-import type { RequestIdentity } from './wallet.types';
+import type { RequestIdentity, WalletOperation } from './wallet.types';
 
 export interface CanonicalRequestInput {
   operation: WalletOperation;

@@ -87,7 +87,10 @@ describe('wallet money movement integration', () => {
     expect(response.status).toBe(400);
     expect(response.body).toEqual({
       error: 'INSUFFICIENT_BALANCE',
-      message: 'Wallet balance is insufficient for this operation',
+      message:
+        operation === 'withdraw'
+          ? 'Wallet balance is insufficient for this withdrawal'
+          : 'Wallet balance is insufficient for this operation',
     });
     expect(await prisma.transaction.count({ where: { walletId: wallet.walletId } })).toBe(0);
     expect(await walletReconciliation(prisma, wallet)).toEqual({

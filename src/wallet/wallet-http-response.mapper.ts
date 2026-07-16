@@ -1,5 +1,5 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
-import type { WalletErrorCode } from './wallet.errors';
+import { walletErrors, type WalletErrorCode } from './wallet.errors';
 import type {
   WalletErrorBody,
   WalletCommandResult,
@@ -29,6 +29,9 @@ export interface WalletHttpResponse {
 }
 
 type WalletFailureDetails = Extract<WalletRequestResult, { kind: 'failure' }>['error'];
+const FIXED_MONEY = /^(?:0|[1-9]\d{0,15})\.\d{2}$/;
+const TRANSACTION_TYPES = new Set(['DEPOSIT', 'WITHDRAWAL', 'BET', 'WIN', 'ROLLBACK']);
+const TRANSACTION_STATUSES = new Set(['COMPLETED', 'ROLLED_BACK']);
 
 @Injectable()
 export class WalletHttpResponseMapper {
@@ -39,26 +42,63 @@ export class WalletHttpResponseMapper {
     return this.presentError(result.error);
   }
 
-  toCommandResult(status: number, body: WalletResponseBody): WalletCommandResult {
-    if (status < Number(HttpStatus.BAD_REQUEST)) {
-      return { kind: 'success', body: body as WalletTransactionResponse };
+  toCommandResult(status: number, body: unknown): WalletCommandResult {
+    if (status === Number(HttpStatus.OK) && this.isWalletTransactionResponse(body)) {
+      return { kind: 'success', body };
     }
-    const error = body as WalletErrorBody;
-    return {
-      kind: 'failure',
-      error: { code: error.error as WalletErrorCode, message: error.message },
-    };
+    if (this.isWalletErrorBody(body) && this.isWalletErrorCode(body.error)) {
+      const code = body.error;
+      if (Number(HTTP_STATUS_BY_ERROR[code]) === status) {
+        return { kind: 'failure', error: { code, message: body.message } };
+      }
+    }
+    throw walletErrors.temporarilyUnavailable();
   }
 
   private presentError(error: WalletFailureDetails): WalletHttpResponse {
     const status = HTTP_STATUS_BY_ERROR[error.code];
-    const headers = error.retryAfterSeconds
-      ? { 'Retry-After': String(error.retryAfterSeconds) }
-      : undefined;
+    const headers =
+      error.retryAfterSeconds !== undefined
+        ? { 'Retry-After': String(error.retryAfterSeconds) }
+        : undefined;
     return {
       status,
       body: { error: error.code, message: error.message },
       ...(headers ? { headers } : {}),
     };
+  }
+
+  private isWalletTransactionResponse(value: unknown): value is WalletTransactionResponse {
+    if (!this.isRecord(value) || !this.isRecord(value.transaction)) return false;
+    const transaction = value.transaction;
+    return (
+      typeof value.balance === 'string' &&
+      FIXED_MONEY.test(value.balance) &&
+      typeof transaction.id === 'string' &&
+      transaction.id.length > 0 &&
+      typeof transaction.type === 'string' &&
+      TRANSACTION_TYPES.has(transaction.type) &&
+      typeof transaction.amount === 'string' &&
+      FIXED_MONEY.test(transaction.amount) &&
+      typeof transaction.status === 'string' &&
+      TRANSACTION_STATUSES.has(transaction.status) &&
+      (transaction.referenceId === undefined ||
+        transaction.referenceId === null ||
+        typeof transaction.referenceId === 'string')
+    );
+  }
+
+  private isWalletErrorBody(value: unknown): value is WalletErrorBody {
+    return (
+      this.isRecord(value) && typeof value.error === 'string' && typeof value.message === 'string'
+    );
+  }
+
+  private isWalletErrorCode(value: string): value is WalletErrorCode {
+    return Object.hasOwn(HTTP_STATUS_BY_ERROR, value);
+  }
+
+  private isRecord(value: unknown): value is Record<string, unknown> {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
   }
 }

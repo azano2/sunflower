@@ -33,6 +33,11 @@ export const walletErrors = {
       code: 'INSUFFICIENT_BALANCE',
       message: 'Wallet balance is insufficient for this operation',
     }),
+  insufficientWithdrawal: () =>
+    new WalletDomainError({
+      code: 'INSUFFICIENT_BALANCE',
+      message: 'Wallet balance is insufficient for this withdrawal',
+    }),
   betNotFound: () =>
     new WalletDomainError({
       code: 'BET_NOT_FOUND',

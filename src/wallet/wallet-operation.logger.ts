@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { WalletOperation } from '@prisma/client';
+import type { WalletOperation } from './wallet.types';
 
 export type WalletRetryClassification =
   'executed' | 'replayed' | 'recovered' | 'conflict' | 'retryable' | 'failed';

@@ -1,9 +1,13 @@
 import { Inject, Injectable } from '@nestjs/common';
+import { createRequestIdentity } from './idempotency';
+import { WalletCommandProcessor } from './wallet-command.processor';
 import { MoneyAmount } from './wallet.money';
 import { WalletDomainError, walletErrors } from './wallet.errors';
 import type {
   BetCommand,
+  BalanceCommand,
   DepositCommand,
+  RequestIdentity,
   RollbackCommand,
   WalletCommandResult,
   WinCommand,
@@ -15,35 +19,46 @@ import {
   type WalletAccount,
 } from './ports/wallet-repository';
 import { walletFailure, walletTransactionSuccess } from './wallet-operation-results';
-import { WalletCommandCoordinator } from './wallet-command.coordinator';
+import type { WalletRequestLimitContext } from './ports/wallet-request-limiter';
+
+type WalletResolution =
+  { kind: 'found'; wallet: WalletAccount } | { kind: 'rejected'; result: WalletCommandResult };
+
+type BalanceCommandHandler = (
+  repository: WalletRepository,
+  wallet: WalletAccount,
+  amount: MoneyAmount,
+) => Promise<WalletCommandResult>;
+
+type CommandErrorRecovery = (error: unknown) => WalletCommandResult | undefined;
 
 @Injectable()
 export class WalletCommandService {
   constructor(
     @Inject(WalletRepository) private readonly repository: WalletRepository,
-    private readonly commandCoordinator: WalletCommandCoordinator,
+    private readonly commandProcessor: WalletCommandProcessor,
   ) {}
 
   deposit(command: DepositCommand): Promise<WalletCommandResult> {
-    return this.commandCoordinator.handle(command, (repository, wallet, amount) =>
+    return this.handle(command, (repository, wallet, amount) =>
       this.depositFunds(repository, wallet, command, amount),
     );
   }
 
   withdraw(command: WithdrawalCommand): Promise<WalletCommandResult> {
-    return this.commandCoordinator.handle(command, (repository, wallet, amount) =>
+    return this.handle(command, (repository, wallet, amount) =>
       this.withdrawFunds(repository, wallet, command, amount),
     );
   }
 
   bet(command: BetCommand): Promise<WalletCommandResult> {
-    return this.commandCoordinator.handle(command, (repository, wallet, amount) =>
+    return this.handle(command, (repository, wallet, amount) =>
       this.placeBet(repository, wallet, command, amount),
     );
   }
 
   win(command: WinCommand): Promise<WalletCommandResult> {
-    return this.commandCoordinator.handle(
+    return this.handle(
       command,
       (repository, wallet, amount) => this.settleWin(repository, wallet, command, amount),
       (error) =>
@@ -53,9 +68,103 @@ export class WalletCommandService {
 
   async rollback(command: RollbackCommand): Promise<WalletCommandResult> {
     const currency = await this.repository.findTransactionCurrency(command.transactionId);
-    return this.commandCoordinator.handleRollback(command, currency, (repository) =>
-      this.compensate(repository, command),
+    const requestIdentity = createRequestIdentity({
+      operation: command.operation,
+      playerId: command.playerId,
+      currency: currency ?? 'UNKNOWN',
+      detail: command.transactionId,
+    });
+    return this.translateIdempotencyConflict(() =>
+      this.commandProcessor.process(
+        command.idempotencyKey,
+        requestIdentity,
+        (repository) => this.compensate(repository, command),
+        this.rateLimitContext(command),
+      ),
     );
+  }
+
+  private async handle(
+    command: BalanceCommand,
+    handler: BalanceCommandHandler,
+    recoverExecutionError?: CommandErrorRecovery,
+  ): Promise<WalletCommandResult> {
+    const amount = MoneyAmount.from(command.amount);
+    const requestIdentity = createRequestIdentity({
+      operation: command.operation,
+      playerId: command.playerId,
+      currency: command.currency,
+      amount,
+      detail: this.requestFingerprintDetail(command),
+    });
+    try {
+      return await this.translateIdempotencyConflict(() =>
+        this.commandProcessor.process(
+          command.idempotencyKey,
+          requestIdentity,
+          async (repository) => {
+            const resolution = await this.resolveWallet(repository, command);
+            if (resolution.kind === 'rejected') return resolution.result;
+            return handler(repository, resolution.wallet, amount);
+          },
+          this.rateLimitContext(command),
+        ),
+      );
+    } catch (error) {
+      const recovered = recoverExecutionError?.(error);
+      if (!recovered) throw error;
+      return this.storeRecoveredResult(command, requestIdentity, recovered);
+    }
+  }
+
+  private storeRecoveredResult(
+    command: BalanceCommand,
+    requestIdentity: RequestIdentity,
+    recovered: WalletCommandResult,
+  ): Promise<WalletCommandResult> {
+    return this.translateIdempotencyConflict(() =>
+      this.commandProcessor.process(
+        command.idempotencyKey,
+        requestIdentity,
+        () => Promise.resolve(recovered),
+        this.rateLimitContext(command),
+      ),
+    );
+  }
+
+  private async resolveWallet(
+    repository: WalletRepository,
+    command: BalanceCommand,
+  ): Promise<WalletResolution> {
+    if (!(await repository.playerExists(command.playerId))) {
+      return { kind: 'rejected', result: walletFailure(walletErrors.playerNotFound()) };
+    }
+    const wallet = await repository.findWallet(command.playerId, command.currency);
+    if (!wallet) {
+      return { kind: 'rejected', result: walletFailure(walletErrors.walletNotFound()) };
+    }
+    return { kind: 'found', wallet };
+  }
+
+  private async translateIdempotencyConflict(
+    processCommand: () => Promise<WalletCommandResult>,
+  ): Promise<WalletCommandResult> {
+    try {
+      return await processCommand();
+    } catch (error) {
+      if (!this.isIdempotencyConflict(error)) throw error;
+      return walletFailure(error);
+    }
+  }
+
+  private requestFingerprintDetail(command: BalanceCommand): string | undefined {
+    if (command.operation === 'BET') return command.gameId;
+    if (command.operation === 'WIN') return command.betTransactionId;
+    return undefined;
+  }
+
+  private rateLimitContext(command: BalanceCommand | RollbackCommand): WalletRequestLimitContext {
+    return { playerId: command.playerId, clientIp: command.clientIp };
   }
 
   private async depositFunds(
@@ -100,7 +209,13 @@ export class WalletCommandService {
     transactionType: 'WITHDRAWAL' | 'BET',
   ): Promise<WalletCommandResult> {
     const balance = await repository.debitBalanceIfSufficient(wallet.id, amount);
-    if (!balance) return walletFailure(walletErrors.insufficientBalance());
+    if (!balance) {
+      return walletFailure(
+        transactionType === 'WITHDRAWAL'
+          ? walletErrors.insufficientWithdrawal()
+          : walletErrors.insufficientBalance(),
+      );
+    }
     const transaction = await repository.appendTransaction({
       walletId: wallet.id,
       type: transactionType,
@@ -190,5 +305,9 @@ export class WalletCommandService {
 
   private isAlreadySettled(error: unknown): boolean {
     return error instanceof WalletDomainError && error.details.code === 'BET_ALREADY_SETTLED';
+  }
+
+  private isIdempotencyConflict(error: unknown): error is WalletDomainError {
+    return error instanceof WalletDomainError && error.details.code === 'IDEMPOTENCY_KEY_CONFLICT';
   }
 }

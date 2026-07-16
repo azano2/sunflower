@@ -15,7 +15,6 @@ const redisUrl = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
 const redisPrefix = `wallet-cache-test:${randomUUID()}`;
 const originalEnvironment = {
   prefix: process.env.WALLET_REDIS_KEY_PREFIX,
-  ttl: process.env.WALLET_BALANCE_CACHE_TTL_SECONDS,
 };
 
 let app: INestApplication;
@@ -25,7 +24,6 @@ const fixtures: WalletFixture[] = [];
 
 beforeAll(async () => {
   process.env.WALLET_REDIS_KEY_PREFIX = redisPrefix;
-  process.env.WALLET_BALANCE_CACHE_TTL_SECONDS = '30';
   redis = new Redis(redisUrl, { maxRetriesPerRequest: 1, retryStrategy: () => null });
   app = await createTestApplication();
   prisma = app.get(PrismaService);
@@ -102,35 +100,38 @@ async function clearCacheKeys(): Promise<void> {
 function restoreEnvironment(): void {
   if (originalEnvironment.prefix === undefined) delete process.env.WALLET_REDIS_KEY_PREFIX;
   else process.env.WALLET_REDIS_KEY_PREFIX = originalEnvironment.prefix;
-  if (originalEnvironment.ttl === undefined) delete process.env.WALLET_BALANCE_CACHE_TTL_SECONDS;
-  else process.env.WALLET_BALANCE_CACHE_TTL_SECONDS = originalEnvironment.ttl;
 }
 
-describe('Redis balance cache', () => {
-  it('reads PostgreSQL on a miss and stores a fixed-scale value with a TTL', async () => {
+describe('authoritative wallet balance', () => {
+  it('reads PostgreSQL without populating Redis', async () => {
     const wallet = await fixture('123.45');
 
     const response = await balance(wallet);
 
     expect(response.status).toBe(200);
     expect(response.body).toEqual({ currency: wallet.currency, balance: '123.45' });
-    expect(await redis.get(cacheKey(wallet))).toBe('123.45');
-    const ttl = await redis.ttl(cacheKey(wallet));
-    expect(ttl).toBeGreaterThan(0);
-    expect(ttl).toBeLessThanOrEqual(30);
+    expect(await redis.get(cacheKey(wallet))).toBeNull();
   });
 
-  it('serves a valid cached fixed-scale balance', async () => {
+  it('ignores an older Redis balance on 100 post-commit reads', async () => {
     const wallet = await fixture('100.00');
     await redis.set(cacheKey(wallet), '77.25', 'EX', 30);
 
-    const response = await balance(wallet);
+    const responses = [];
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      responses.push(await balance(wallet));
+    }
 
-    expect(response.status).toBe(200);
-    expect(response.body).toEqual({ currency: wallet.currency, balance: '77.25' });
+    expect(responses.every((response) => response.status === 200)).toBe(true);
+    expect(
+      responses.every(
+        (response) =>
+          response.body.currency === wallet.currency && response.body.balance === '100.00',
+      ),
+    ).toBe(true);
   });
 
-  it('falls back to PostgreSQL and refreshes malformed cache data', async () => {
+  it('ignores malformed legacy cache data', async () => {
     const wallet = await fixture('100.00');
     await redis.set(cacheKey(wallet), 'not-money', 'EX', 30);
 
@@ -138,10 +139,10 @@ describe('Redis balance cache', () => {
 
     expect(response.status).toBe(200);
     expect(response.body.balance).toBe('100.00');
-    expect(await redis.get(cacheKey(wallet))).toBe('100.00');
+    expect(await redis.get(cacheKey(wallet))).toBe('not-money');
   });
 
-  it('invalidates after every committed command type, including rollback', async () => {
+  it('observes every committed command type, including rollback', async () => {
     const wallet = await fixture('100.00');
     expect((await balance(wallet)).body.balance).toBe('100.00');
 

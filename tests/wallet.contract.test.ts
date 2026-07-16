@@ -5,9 +5,10 @@ import {
   assertWalletReconciled,
   cleanupWalletFixture,
   createWalletFixture,
+  expectWalletDurableState,
   WalletFixture,
 } from './helpers/test-db';
-import { createTestApplication } from './helpers/test-app';
+import { createTestApplication, expectErrorResponse } from './helpers/test-app';
 
 const apiKey = 'test-api-key';
 let app: INestApplication;
@@ -91,6 +92,20 @@ describe('wallet command contracts', () => {
     });
   });
 
+  it('matches the published insufficient-withdrawal error exactly', async () => {
+    const wallet = await fixture();
+    const response = await postCommand(
+      `/players/${wallet.playerId}/wallet/withdraw`,
+      `insufficient-withdrawal-${wallet.playerId}`,
+    ).send({ amount: 1000.01, currency: wallet.currency });
+
+    expectErrorResponse(response, {
+      status: 400,
+      error: 'INSUFFICIENT_BALANCE',
+      message: 'Wallet balance is insufficient for this withdrawal',
+    });
+  });
+
   it('places a 10.00 bet and returns one completed transaction with balance 990.00', async () => {
     const wallet = await fixture();
     const response = await postCommand(
@@ -109,6 +124,36 @@ describe('wallet command contracts', () => {
       balance: '990.00',
     });
   });
+
+  it.each(['deposit', 'withdraw', 'bet', 'win'])(
+    'rejects an unsafe %s amount before creating any durable effect',
+    async (operation) => {
+      const wallet = await fixture();
+      const key = `unsafe-${operation}-${wallet.playerId}`;
+      const response = await postCommand(
+        `/players/${wallet.playerId}/wallet/${operation}`,
+        key,
+      ).send({
+        amount: 1_000_000_000.01,
+        currency: wallet.currency,
+        ...(operation === 'bet' ? { gameId: 'game' } : {}),
+        ...(operation === 'win' ? { betTransactionId: 'bet' } : {}),
+      });
+
+      expectErrorResponse(response, {
+        status: 400,
+        error: 'VALIDATION_ERROR',
+        message:
+          'amount must be positive, finite, no greater than 1000000000.00, and have at most two decimal places',
+      });
+      await expectWalletDurableState(
+        prisma,
+        wallet,
+        { balance: wallet.openingBalance, transactionCount: 0, idempotencyCount: 0 },
+        key,
+      );
+    },
+  );
 });
 
 describe('win settlement contracts', () => {
@@ -221,5 +266,29 @@ describe('shared wallet route contracts', () => {
       key.trim().length === 0 ? 'IDEMPOTENCY_KEY_REQUIRED' : 'VALIDATION_ERROR',
     );
     expect(await prisma.transaction.count({ where: { walletId: wallet.walletId } })).toBe(0);
+  });
+
+  it('returns the authoritative balance when Redis is unavailable', async () => {
+    const previousUrl = process.env.REDIS_URL;
+    process.env.REDIS_URL = 'redis://127.0.0.1:6399';
+    const outageApp = await createTestApplication();
+    if (previousUrl === undefined) delete process.env.REDIS_URL;
+    else process.env.REDIS_URL = previousUrl;
+    const wallet = await fixture();
+
+    try {
+      const response = await request(outageApp.getHttpServer())
+        .get(`/players/${wallet.playerId}/wallet/balance`)
+        .query({ currency: wallet.currency })
+        .set('X-API-Key', apiKey);
+
+      expect(response.status).toBe(200);
+      expect(response.body).toEqual({
+        currency: wallet.currency,
+        balance: wallet.openingBalance,
+      });
+    } finally {
+      await outageApp.close();
+    }
   });
 });

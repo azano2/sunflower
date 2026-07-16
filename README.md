@@ -1,161 +1,90 @@
-# Player Wallet Service — Backend Assignment
+# Player Wallet Service
 
-## Context
+A concurrency-safe NestJS wallet API backed by PostgreSQL. The implementation focuses on the four
+things that matter most for financial state: exact values, atomic balance and ledger updates,
+database-enforced concurrency, and durable idempotency.
 
-You're joining a gaming platform that serves hundreds of thousands of concurrent players. Every game interaction — placing a bet, winning a prize, depositing coins — flows through the wallet service. Financial correctness is critical: the balance must always be accurate, even under heavy concurrent load.
+The supplied exercise is preserved unchanged in [ASSIGNMENT.md](ASSIGNMENT.md). Architecture
+decisions and scale trade-offs are in [DESIGN.md](DESIGN.md).
 
-Your task is to build the core wallet service API.
+## What is implemented
 
-## Your Task
+- Deposit, withdrawal, bet, win settlement, and paginated transaction history.
+- Atomic balance mutation, immutable ledger insertion, and idempotency completion in one transaction.
+- Conditional debit SQL that prevents negative balances under concurrent requests and across app instances.
+- Durable replay of the original success or domain rejection for an exact duplicate request.
+- Conflict detection when an idempotency key is reused for a different operation or payload.
+- One completed win per bet and one completed rollback per original transaction, enforced in PostgreSQL.
+- Bonus rollback, authoritative balance, and Redis-backed rate-limit endpoints.
+- Stable error envelopes, fixed two-decimal money responses, structured operation logs, and graceful Redis degradation.
 
-Build a wallet service with the following endpoints:
+Redis is deliberately not used as a balance cache. A cache-aside implementation can repopulate an
+older value after a command commits; an indexed PostgreSQL lookup is simpler and provides honest
+read-after-write behavior at this assignment's scale. Redis remains optional and fail-open for rate limiting.
 
-1. **`POST /players/:id/wallet/deposit`** — Deposit coins into a player's wallet
-2. **`POST /players/:id/wallet/withdraw`** — Withdraw coins (fail if insufficient balance)
-3. **`POST /players/:id/wallet/bet`** — Place a bet (debit from wallet)
-4. **`POST /players/:id/wallet/win`** — Credit winnings (linked to a specific bet)
-5. **`GET /players/:id/wallet/transactions`** — Retrieve paginated transaction history
+## Clean setup
 
-### Requirements
+Prerequisites:
 
-- **Idempotency:** Every request includes an `X-Idempotency-Key` header. If the same key is sent twice, return the original result without reprocessing.
-- **Concurrency Safety:** Two simultaneous requests to the same wallet must never produce an incorrect balance. For example, two concurrent bets of $100 against a $150 balance must not both succeed.
-- **Balance Integrity:** The balance must never go negative.
-- **Tests:** Write unit/integration tests for the core logic. Include at least one test that demonstrates your concurrency guarantee works.
+- Node.js 18 or newer
+- Docker with Compose
 
-## Getting Started
-
-### Prerequisites
-
-- Docker & Docker Compose
-- Node.js >= 18
-
-### Setup
+From a clean checkout:
 
 ```bash
-# Start PostgreSQL and Redis
+cp .env.example .env
 docker compose up -d
-
-# Install dependencies
-npm install
-
-# Run database migrations and seed data
+npm ci
 npm run db:migrate
 npm run db:seed
-
-# Start the development server
 npm run dev
 ```
 
-The server will start on `http://localhost:3000`.
-
-### Verify it works
+The API listens on `http://localhost:3000`. Verify it with:
 
 ```bash
 curl http://localhost:3000/health
 ```
 
-### Seed Data
+The seed command prints each generated player ID. Every seeded player has `SC` and `GC` wallets with
+an opening balance of `1000.00`.
 
-The database comes pre-seeded with 5 players. Each player has two wallets:
+## API contract
 
-- **SC** (Social Coins) — balance: 1000.00
-- **GC** (Game Coins) — balance: 1000.00
+Every wallet route requires:
 
-### Available Scripts
-
-| Command              | Description                                      |
-| -------------------- | ------------------------------------------------ |
-| `npm run dev`        | Start dev server                                 |
-| `npm test`           | Run tests                                        |
-| `npm run test:watch` | Run tests in watch mode                          |
-| `npm run db:migrate` | Run Prisma migrations                            |
-| `npm run db:seed`    | Seed the database                                |
-| `npm run db:reset`   | Reset DB (drops all data, re-migrates, re-seeds) |
-| `npm run db:studio`  | Open Prisma Studio (DB browser)                  |
-
-## Tech Stack
-
-- **NestJS** + **TypeScript** — Web framework (modules, controllers, services, dependency injection)
-- **Prisma** — ORM with PostgreSQL
-- **Redis** — Available via Docker Compose (usage is optional but encouraged for bonus)
-- **Jest** + **Supertest** + **@nestjs/testing** — Testing
-- **class-validator** + **class-transformer** — Request validation via DTOs
-- **decimal.js** — Safe decimal arithmetic (included)
-
-## Project Structure
-
-```
-src/
-├── main.ts                    # NestJS bootstrap
-├── app.module.ts              # Root module (imports PrismaModule, WalletModule)
-├── common/
-│   └── guards/
-│       └── api-key.guard.ts   # API key guard (pre-built, applied to wallet routes)
-├── prisma/
-│   ├── prisma.module.ts       # @Global module exporting PrismaService
-│   └── prisma.service.ts      # extends PrismaClient, lifecycle hooks
-├── health/
-│   └── health.controller.ts   # GET /health (not protected by API key)
-└── wallet/
-    ├── wallet.module.ts       # WalletModule
-    ├── wallet.controller.ts   # Stub endpoints (your task: implement these)
-    └── dto/
-        ├── deposit.dto.ts     # class-validator DTO
-        ├── withdraw.dto.ts
-        ├── bet.dto.ts
-        ├── win.dto.ts
-        └── get-transactions.dto.ts  # Query params for transaction history
+```text
+X-API-Key: test-api-key
 ```
 
-### Key Patterns
+Every mutating route also requires a non-empty `X-Idempotency-Key` of at most 255 characters.
+Amounts are JSON numbers greater than zero, with at most two fractional digits, and no greater than
+`1000000000.00`. Money in responses is always a fixed two-decimal string.
 
-- **Modules:** Each feature is encapsulated in a NestJS module
-- **Dependency Injection:** Services are `@Injectable()` and injected via constructors
-- **DTOs with class-validator:** Request validation via decorators (`@IsNumber()`, `@IsPositive()`, etc.)
-- **ValidationPipe:** Registered globally in `AppModule` as `APP_PIPE`
-- **Guards:** `@UseGuards()` decorator for route protection (API key guard is pre-applied)
-- **Exception Filters:** Use `@Catch()` exception filters to map domain errors to HTTP responses
-- **@nestjs/testing:** Tests use `Test.createTestingModule({ imports: [AppModule] })` for full integration testing
+| Method | Route                                         | Purpose                                   |
+| ------ | --------------------------------------------- | ----------------------------------------- |
+| `POST` | `/players/:id/wallet/deposit`                 | Credit a wallet                           |
+| `POST` | `/players/:id/wallet/withdraw`                | Debit if sufficient funds exist           |
+| `POST` | `/players/:id/wallet/bet`                     | Debit and record a game ID                |
+| `POST` | `/players/:id/wallet/win`                     | Credit one valid, unsettled bet           |
+| `GET`  | `/players/:id/wallet/transactions`            | Return deterministic paginated history    |
+| `GET`  | `/players/:id/wallet/balance`                 | Read the authoritative PostgreSQL balance |
+| `POST` | `/players/:id/wallet/rollback/:transactionId` | Append a compensating transaction         |
 
-## Authentication
+Example deposit:
 
-All wallet endpoints (everything under `/players/...`) are protected by an API key guard. You must include the following header on every wallet request:
-
+```bash
+curl -X POST http://localhost:3000/players/PLAYER_ID/wallet/deposit \
+  -H 'Content-Type: application/json' \
+  -H 'X-API-Key: test-api-key' \
+  -H 'X-Idempotency-Key: deposit-example-1' \
+  -d '{"amount":100,"currency":"SC"}'
 ```
-X-API-Key: <your-api-key>
-```
-
-The API key is configured via the `API_KEY` environment variable (defaults to `test-api-key`). Requests without a valid key receive a `401` response:
 
 ```json
-{ "error": "UNAUTHORIZED", "message": "Invalid or missing API key" }
-```
-
-The health check endpoint (`GET /health`) is **not** protected and does not require an API key.
-
-> **Note:** The `ApiKeyGuard` is already implemented and applied at `src/common/guards/api-key.guard.ts`. You do not need to build this — it is provided as scaffolding.
-
-## API Specification
-
-All wallet endpoints are under `/players/:id/wallet/...`
-
-Every mutating request must include the header:
-
-```
-X-Idempotency-Key: <unique-string>
-```
-
-### Deposit
-
-```
-POST /players/:id/wallet/deposit
-Body: { "amount": 100.00, "currency": "SC" }
-
-Success (200):
 {
   "transaction": {
-    "id": "clx...",
+    "id": "transaction-id",
     "type": "DEPOSIT",
     "amount": "100.00",
     "status": "COMPLETED"
@@ -164,114 +93,103 @@ Success (200):
 }
 ```
 
-### Withdraw
+Errors use one shape:
 
-```
-POST /players/:id/wallet/withdraw
-Body: { "amount": 50.00, "currency": "SC" }
-
-Success (200): Same structure as deposit, type = "WITHDRAWAL"
-
-Error (400):
+```json
 { "error": "INSUFFICIENT_BALANCE", "message": "Wallet balance is insufficient for this withdrawal" }
 ```
 
-### Bet
+An exact replay returns the stored status and body without another effect. Reusing the key with a
+different request returns `409 IDEMPOTENCY_KEY_CONFLICT`. A rate-limited request returns `429` with
+the same error shape and a `Retry-After` header.
 
-```
-POST /players/:id/wallet/bet
-Body: { "amount": 10.00, "currency": "SC", "gameId": "roulette-123" }
+## Correctness model
 
-Success (200): Same structure, type = "BET"
-
-Error (400): INSUFFICIENT_BALANCE
-```
-
-### Win
-
-```
-POST /players/:id/wallet/win
-Body: { "amount": 25.00, "currency": "SC", "betTransactionId": "clx..." }
-
-Success (200): Same structure, type = "WIN" (referenceId links to the bet)
-
-Error (404): { "error": "BET_NOT_FOUND", "message": "..." }
-Error (400): { "error": "BET_ALREADY_SETTLED", "message": "..." }
+```mermaid
+flowchart LR
+  HTTP[WalletController] --> Service[WalletCommandService]
+  Service --> Processor[WalletCommandProcessor]
+  Processor --> Repository[PrismaWalletRepository]
+  Repository --> DB[(PostgreSQL)]
+  HTTP --> Query[WalletQueryService]
+  Query --> Repository
 ```
 
-### Transaction History
+- `WalletController` owns validated transport input and HTTP presentation.
+- `WalletCommandService` owns command intent, eligibility, and financial policy.
+- `WalletCommandProcessor` owns the bounded transaction, idempotency state, and replay ordering.
+- `PrismaWalletRepository` owns conditional SQL, row locks, ledger writes, and known database conflicts.
+- `WalletQueryService` owns authoritative balance and history reads.
 
-```
-GET /players/:id/wallet/transactions?currency=SC&page=1&limit=20
+The critical debit is one PostgreSQL statement:
 
-Query Parameters:
-  currency (required) — Wallet currency to filter by (e.g. "SC", "GC")
-  page     (optional) — Page number, default 1
-  limit    (optional) — Results per page, default 20, max 100
-
-Success (200):
-{
-  "transactions": [
-    {
-      "id": "clx...",
-      "type": "DEPOSIT",
-      "amount": "100",
-      "status": "COMPLETED",
-      "createdAt": "2026-01-15T12:00:00.000Z"
-    }
-  ],
-  "pagination": {
-    "page": 1,
-    "limit": 20,
-    "total": 45,
-    "totalPages": 3
-  }
-}
-
-Error (404): { "error": "PLAYER_NOT_FOUND", "message": "..." }
-Error (400): { "error": "VALIDATION_ERROR", "message": "..." } (missing currency)
+```sql
+UPDATE "Wallet"
+SET "balance" = "balance" - $amount
+WHERE "id" = $walletId AND "balance" >= $amount
+RETURNING "balance";
 ```
 
-### Error Format
+PostgreSQL serializes competing updates and re-evaluates the predicate after waiting. A database
+check constraint independently rejects negative stored balances. The wallet update, ledger row,
+idempotency outcome, and settlement reference all commit or roll back together.
 
-All errors follow this structure:
+## Verification
 
-```json
-{ "error": "ERROR_CODE", "message": "Human readable description" }
+Tests use real PostgreSQL for persistence, concurrency, idempotency, rollback, and settlement
+guarantees. They create isolated player fixtures and reconcile each wallet from its ledger.
+
+For local verification, a dedicated test database is recommended:
+
+```bash
+docker compose exec -T postgres createdb -U postgres wallet_service_test
+export DATABASE_URL='postgresql://postgres:postgres@localhost:5432/wallet_service_test?schema=public'
+npx prisma migrate deploy
 ```
 
-## Evaluation Criteria
+Run all gates:
 
-| Area                     | What we look for                                                                              | Weight |
-| ------------------------ | --------------------------------------------------------------------------------------------- | ------ |
-| **Correctness**          | Transactions are atomic, balance is always consistent, edge cases are handled                 | 30%    |
-| **Concurrency Handling** | Your approach to preventing race conditions and the reasoning behind your choice              | 25%    |
-| **Code Quality**         | Clear NestJS structure, proper use of modules/DI/decorators, error handling, TypeScript usage | 20%    |
-| **Testing**              | Meaningful tests using @nestjs/testing, especially one proving the concurrency guarantee      | 15%    |
-| **Design Thinking**      | Trade-off awareness — what would you change at 10x or 100x scale?                             | 10%    |
+```bash
+npx tsc --noEmit
+npm run lint
+npm run format:check
+npm audit --omit=dev --audit-level=high
+npm run test:unit
+npm run test:integration
+npm run test:concurrency
+npm run test:bonus
+npm run test:redis-off
+npm run test:diagnose
+npm test -- --coverage
+```
 
-### Must-Haves (pass/fail)
+The focused scripts are conveniences; `npm test` runs the complete suite. `test:redis-off` proves
+that financial correctness and authoritative balance reads do not depend on Redis.
 
-- All four endpoints work correctly
-- Concurrent requests never produce incorrect balances
-- Idempotency prevents duplicate processing
-- Balance never goes negative
+## Configuration
 
-## Bonus Challenges
+| Variable                         | Purpose                              | Example/default          |
+| -------------------------------- | ------------------------------------ | ------------------------ |
+| `DATABASE_URL`                   | PostgreSQL connection                | See `.env.example`       |
+| `API_KEY`                        | Wallet route credential              | `test-api-key`           |
+| `REDIS_URL`                      | Optional rate-limit store            | `redis://127.0.0.1:6379` |
+| `WALLET_RATE_LIMIT_ENABLED`      | Enable optional limiter              | `true`                   |
+| `WALLET_RATE_LIMIT_PLAYER_MAX`   | Per-player window maximum            | `100`                    |
+| `WALLET_RATE_LIMIT_IP_MAX`       | Per-IP window maximum                | `10000`                  |
+| `WALLET_RATE_LIMIT_WINDOW_MS`    | Fixed-window duration                | `60000`                  |
+| `WALLET_TRANSACTION_MAX_WAIT_MS` | Prisma transaction acquisition bound | `2000`                   |
+| `WALLET_TRANSACTION_TIMEOUT_MS`  | Transaction duration bound           | `5000`                   |
+| `WALLET_LOCK_TIMEOUT_MS`         | PostgreSQL lock wait bound           | `2000`                   |
 
-If you finish the core requirements early:
+Never use the development database for destructive experiments. `.env` is ignored; only
+`.env.example` belongs in source control.
 
-1. **Redis caching** — Cache wallet balances in Redis for fast reads, invalidate on writes
-2. **Rollback endpoint** — `POST /players/:id/wallet/rollback/:transactionId` to reverse a transaction
-3. **Rate limiting** — Limit requests per player to prevent abuse
-4. **Design doc** — Write a brief document (DESIGN.md) explaining your trade-offs and what you'd change at higher scale
+## Deliberate scope choices
 
-## Time Expectation
-
-We expect this to take approximately **2-3 hours**. We value quality and thoughtfulness over completeness — it's better to have well-tested core endpoints than all bonuses done hastily.
-
-## Submission
-
-Please submit your solution as a **private GitHub repository** or a **zip file** containing the full project. Include all source code, tests, and any documentation you've written.
-
-Do NOT include `node_modules/` in your submission.
+- JSON numeric amounts are retained for contract compatibility, but the public maximum is narrower
+  than `DECIMAL(18,2)` so accepted cents are not silently rounded by JavaScript.
+- PostgreSQL remains the only financial authority. Redis failure cannot authorize or block a wallet effect.
+- The service uses explicit methods and one repository port; it does not add CQRS, a command bus,
+  distributed locks, queues, or speculative microservices.
+- At higher scale, ledger partitioning, read replicas for history, an outbox for downstream events,
+  and a separately designed versioned cache would be considered only with measured need. See [DESIGN.md](DESIGN.md).

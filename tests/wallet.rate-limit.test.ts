@@ -108,10 +108,12 @@ describe('Redis wallet rate limiting', () => {
 
     expect(limited.status).toBe(429);
     expect(limited.headers['retry-after']).toBe('1');
+    expect(limited.headers['retry-after']).toMatch(/^\d+$/);
     expect(limited.body).toEqual({
       error: 'RATE_LIMITED',
       message: 'Wallet request rate limit exceeded',
     });
+    expect(Object.keys(limited.body).sort()).toEqual(['error', 'message']);
     expect(await prisma.transaction.count({ where: { walletId: wallet.walletId } })).toBe(2);
   });
 

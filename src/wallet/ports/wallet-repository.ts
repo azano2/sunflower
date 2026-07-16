@@ -1,6 +1,6 @@
 import type { Decimal } from 'decimal.js';
-import type { TransactionStatus, TransactionType } from '@prisma/client';
 import type { MoneyAmount } from '../wallet.money';
+import type { TransactionStatus, TransactionType } from '../wallet.types';
 
 export interface WalletAccount {
   id: string;

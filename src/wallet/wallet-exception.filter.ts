@@ -6,7 +6,6 @@ import {
   HttpStatus,
   Logger,
 } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
 import { WalletDomainError } from './wallet.errors';
 import { walletFailure } from './wallet-operation-results';
 import { WalletHttpResponseMapper } from './wallet-http-response.mapper';
@@ -31,9 +30,7 @@ interface ErrorMapping {
 export class WalletExceptionFilter implements ExceptionFilter {
   private readonly logger = new Logger(WalletExceptionFilter.name);
 
-  constructor(
-    private readonly httpResponseMapper: WalletHttpResponseMapper = new WalletHttpResponseMapper(),
-  ) {}
+  constructor(private readonly httpResponseMapper: WalletHttpResponseMapper) {}
 
   catch(exception: unknown, host: ArgumentsHost): void {
     const response = host.switchToHttp().getResponse<HttpResponse>();
@@ -91,9 +88,12 @@ export class WalletExceptionFilter implements ExceptionFilter {
   }
 
   private isRetryablePrismaError(error: unknown): boolean {
+    if (!error || typeof error !== 'object') return false;
+    const candidate = error as { name?: unknown; code?: unknown };
     return (
-      error instanceof Prisma.PrismaClientKnownRequestError &&
-      ['P2028', 'P2034'].includes(error.code)
+      candidate.name === 'PrismaClientKnownRequestError' &&
+      typeof candidate.code === 'string' &&
+      ['P2028', 'P2034'].includes(candidate.code)
     );
   }
 

@@ -3,7 +3,7 @@ import { IdempotencyRecord, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { WalletDomainError, walletErrors } from './wallet.errors';
 import { WalletOperationLogger, WalletRetryClassification } from './wallet-operation.logger';
-import type { RequestIdentity, WalletCommandResult, WalletResponseBody } from './wallet.types';
+import type { RequestIdentity, WalletCommandResult } from './wallet.types';
 import { WalletRequestLimitContext, WalletRequestLimiter } from './ports/wallet-request-limiter';
 import { positiveIntegerFromEnvironment } from '../common/configuration/positive-integer-configuration';
 import { WalletRepository } from './ports/wallet-repository';
@@ -12,23 +12,16 @@ import { WalletHttpResponseMapper } from './wallet-http-response.mapper';
 import { walletFailure } from './wallet-operation-results';
 
 export type WalletCommandHandler = (repository: WalletRepository) => Promise<WalletCommandResult>;
-export type TransactionalCommandHandler = (
-  transaction: Prisma.TransactionClient,
-) => Promise<WalletCommandResult>;
 
 @Injectable()
 export class WalletCommandProcessor {
-  private readonly walletRepository: PrismaWalletRepository;
-
   constructor(
     private readonly prisma: PrismaService,
     private readonly operationLogger: WalletOperationLogger,
     private readonly requestLimiter: WalletRequestLimiter,
-    walletRepository?: PrismaWalletRepository,
-    private readonly httpResponseMapper: WalletHttpResponseMapper = new WalletHttpResponseMapper(),
-  ) {
-    this.walletRepository = walletRepository ?? new PrismaWalletRepository(prisma);
-  }
+    private readonly walletRepository: PrismaWalletRepository,
+    private readonly httpResponseMapper: WalletHttpResponseMapper,
+  ) {}
 
   async process(
     idempotencyKey: string,
@@ -36,35 +29,13 @@ export class WalletCommandProcessor {
     handler: WalletCommandHandler,
     rateLimitContext: WalletRequestLimitContext = { playerId: requestIdentity.playerId },
   ): Promise<WalletCommandResult> {
-    return this.processWithContext(
-      idempotencyKey,
-      requestIdentity,
-      handler,
-      (transaction) => this.walletRepository.forTransaction(transaction),
-      rateLimitContext,
-    );
+    return this.processWithContext(idempotencyKey, requestIdentity, handler, rateLimitContext);
   }
 
-  processWithTransaction(
+  private async processWithContext(
     idempotencyKey: string,
     requestIdentity: RequestIdentity,
-    handler: TransactionalCommandHandler,
-    rateLimitContext: WalletRequestLimitContext = { playerId: requestIdentity.playerId },
-  ): Promise<WalletCommandResult> {
-    return this.processWithContext(
-      idempotencyKey,
-      requestIdentity,
-      handler,
-      (transaction) => transaction,
-      rateLimitContext,
-    );
-  }
-
-  private async processWithContext<TContext>(
-    idempotencyKey: string,
-    requestIdentity: RequestIdentity,
-    handler: (context: TContext) => Promise<WalletCommandResult>,
-    contextFactory: (transaction: Prisma.TransactionClient) => TContext,
+    handler: WalletCommandHandler,
     rateLimitContext: WalletRequestLimitContext,
   ): Promise<WalletCommandResult> {
     const startedAt = Date.now();
@@ -75,12 +46,7 @@ export class WalletCommandProcessor {
         return storedResult;
       }
       await this.requestLimiter.assertAllowed(rateLimitContext);
-      const result = await this.processNewCommand(
-        idempotencyKey,
-        requestIdentity,
-        handler,
-        contextFactory,
-      );
+      const result = await this.processNewCommand(idempotencyKey, requestIdentity, handler);
       this.recordResult(requestIdentity, result, 'executed', startedAt);
       return result;
     } catch (error) {
@@ -125,17 +91,16 @@ export class WalletCommandProcessor {
     }
   }
 
-  private processNewCommand<TContext>(
+  private processNewCommand(
     idempotencyKey: string,
     requestIdentity: RequestIdentity,
-    handler: (context: TContext) => Promise<WalletCommandResult>,
-    contextFactory: (transaction: Prisma.TransactionClient) => TContext,
+    handler: WalletCommandHandler,
   ): Promise<WalletCommandResult> {
     return this.prisma.$transaction(
       async (transaction) => {
         await this.configureLockTimeout(transaction);
         await this.claim(transaction, idempotencyKey, requestIdentity);
-        const result = await handler(contextFactory(transaction));
+        const result = await handler(this.walletRepository.forTransaction(transaction));
         await this.complete(transaction, idempotencyKey, result);
         return result;
       },
@@ -191,10 +156,7 @@ export class WalletCommandProcessor {
     if (record.httpStatus === null || record.responseBody === null) {
       throw walletErrors.temporarilyUnavailable();
     }
-    return this.httpResponseMapper.toCommandResult(
-      record.httpStatus,
-      record.responseBody as unknown as WalletResponseBody,
-    );
+    return this.httpResponseMapper.toCommandResult(record.httpStatus, record.responseBody);
   }
 
   private async recoverAmbiguousResult(
@@ -232,10 +194,7 @@ export class WalletCommandProcessor {
     if (record.httpStatus === null || record.responseBody === null) {
       throw walletErrors.temporarilyUnavailable();
     }
-    return this.httpResponseMapper.toCommandResult(
-      record.httpStatus,
-      record.responseBody as unknown as WalletResponseBody,
-    );
+    return this.httpResponseMapper.toCommandResult(record.httpStatus, record.responseBody);
   }
 
   private isUniqueClaimConflict(error: unknown): boolean {

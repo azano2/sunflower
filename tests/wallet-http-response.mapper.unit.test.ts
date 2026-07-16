@@ -25,4 +25,14 @@ describe('WalletHttpResponseMapper', () => {
 
     expect(response.headers).toEqual({ 'Retry-After': '3' });
   });
+
+  it('rejects malformed stored command responses', () => {
+    expect(() =>
+      new WalletHttpResponseMapper().toCommandResult(200, { unexpected: true }),
+    ).toThrow(
+      expect.objectContaining({
+        details: expect.objectContaining({ code: 'TEMPORARY_UNAVAILABLE' }),
+      }),
+    );
+  });
 });

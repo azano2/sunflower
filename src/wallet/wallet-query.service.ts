@@ -2,7 +2,6 @@ import { Inject, Injectable } from '@nestjs/common';
 import { formatMoney } from './wallet.money';
 import { walletErrors } from './wallet.errors';
 import type { WalletQueryResult } from './wallet.types';
-import { WalletBalanceCache } from './ports/wallet-balance-cache';
 import { WalletRepository } from './ports/wallet-repository';
 import {
   transactionHistorySuccess,
@@ -12,10 +11,7 @@ import {
 
 @Injectable()
 export class WalletQueryService {
-  constructor(
-    @Inject(WalletRepository) private readonly repository: WalletRepository,
-    private readonly balanceCache: WalletBalanceCache,
-  ) {}
+  constructor(@Inject(WalletRepository) private readonly repository: WalletRepository) {}
 
   async getTransactions(
     playerId: string,
@@ -34,10 +30,6 @@ export class WalletQueryService {
   }
 
   async getBalance(playerId: string, currency: string): Promise<WalletQueryResult> {
-    const cacheKey = { playerId, currency };
-    const cachedBalance = await this.balanceCache.get(cacheKey);
-    if (cachedBalance !== null) return walletBalanceSuccess(currency, cachedBalance);
-
     if (!(await this.repository.playerExists(playerId))) {
       return walletFailure(walletErrors.playerNotFound());
     }
@@ -45,7 +37,6 @@ export class WalletQueryService {
     if (!wallet) return walletFailure(walletErrors.walletNotFound());
 
     const balance = formatMoney(wallet.balance);
-    await this.balanceCache.put(cacheKey, balance);
     return walletBalanceSuccess(currency, balance);
   }
 }

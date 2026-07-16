@@ -1,5 +1,8 @@
-import type { TransactionStatus, TransactionType, WalletOperation } from '@prisma/client';
 import type { WalletErrorDetails } from './wallet.errors';
+
+export type WalletOperation = 'DEPOSIT' | 'WITHDRAWAL' | 'BET' | 'WIN' | 'ROLLBACK';
+export type TransactionType = WalletOperation;
+export type TransactionStatus = 'COMPLETED' | 'ROLLED_BACK';
 
 export interface WalletErrorBody {
   error: string;

@@ -1,17 +1,13 @@
 import { Prisma } from '@prisma/client';
-import type { WalletBalanceCache } from '../src/wallet/ports/wallet-balance-cache';
 import type { WalletRepository } from '../src/wallet/ports/wallet-repository';
 import type { WalletCommandProcessor } from '../src/wallet/wallet-command.processor';
-import { walletErrors } from '../src/wallet/wallet.errors';
 import { WalletCommandService } from '../src/wallet/wallet-command.service';
-import { WalletCommandCoordinator } from '../src/wallet/wallet-command.coordinator';
 import { WalletQueryService } from '../src/wallet/wallet-query.service';
 
 describe('WalletCommandService repository boundary', () => {
   it('reads a balance through the repository without a database', async () => {
     const repository = repositoryStub();
-    const cache = balanceCacheStub();
-    const service = new WalletQueryService(repository, cache);
+    const service = new WalletQueryService(repository);
 
     const result = await service.getBalance('player-1', 'SC');
 
@@ -20,16 +16,11 @@ describe('WalletCommandService repository boundary', () => {
       body: { currency: 'SC', balance: '125.50' },
     });
     expect(repository.findWallet).toHaveBeenCalledWith('player-1', 'SC');
-    expect(cache.put).toHaveBeenCalledWith(
-      { playerId: 'player-1', currency: 'SC' },
-      '125.50',
-    );
   });
 
   it('orchestrates a deposit through a transaction-scoped repository', async () => {
     const repository = repositoryStub();
-    const cache = balanceCacheStub();
-    const walletCommands = createWalletCommandService(repository, cache);
+    const walletCommands = createWalletCommandService(repository);
 
     const result = await walletCommands.deposit({
       operation: 'DEPOSIT',
@@ -48,32 +39,30 @@ describe('WalletCommandService repository boundary', () => {
         idempotencyKey: 'deposit-key',
       }),
     );
-    expect(cache.invalidate).toHaveBeenCalledWith({ playerId: 'player-1', currency: 'SC' });
   });
 
-  it('does not translate a cache failure into an idempotency conflict response', async () => {
+  it('returns player-not-found without looking up a wallet', async () => {
     const repository = repositoryStub();
-    const cache = balanceCacheStub();
-    const cacheFailure = walletErrors.idempotencyConflict();
-    jest.mocked(cache.invalidate).mockRejectedValue(cacheFailure);
-    const walletCommands = createWalletCommandService(repository, cache);
+    jest.mocked(repository.playerExists).mockResolvedValue(false);
+    const walletCommands = createWalletCommandService(repository);
 
-    await expect(
-      walletCommands.deposit({
-        operation: 'DEPOSIT',
-        playerId: 'player-1',
-        currency: 'SC',
-        amount: 10,
-        idempotencyKey: 'deposit-key',
-      }),
-    ).rejects.toBe(cacheFailure);
+    const result = await walletCommands.deposit({
+      operation: 'DEPOSIT',
+      playerId: 'missing-player',
+      currency: 'SC',
+      amount: 10,
+      idempotencyKey: 'missing-player-key',
+    });
+
+    expect(result).toMatchObject({
+      kind: 'failure',
+      error: { code: 'PLAYER_NOT_FOUND' },
+    });
+    expect(repository.findWallet).not.toHaveBeenCalled();
   });
 });
 
-function createWalletCommandService(
-  repository: WalletRepository,
-  cache: WalletBalanceCache,
-): WalletCommandService {
+function createWalletCommandService(repository: WalletRepository): WalletCommandService {
   const commandProcessor = {
     process: jest.fn(
       async (
@@ -83,10 +72,7 @@ function createWalletCommandService(
       ) => handler(repository),
     ),
   } as unknown as WalletCommandProcessor;
-  return new WalletCommandService(
-    repository,
-    new WalletCommandCoordinator(commandProcessor, cache),
-  );
+  return new WalletCommandService(repository, commandProcessor);
 }
 
 function repositoryStub(): WalletRepository {
@@ -116,13 +102,5 @@ function repositoryStub(): WalletRepository {
       referenceId: null,
       createdAt: new Date('2026-07-15T00:00:00.000Z'),
     }),
-  };
-}
-
-function balanceCacheStub(): WalletBalanceCache {
-  return {
-    get: jest.fn().mockResolvedValue(null),
-    put: jest.fn().mockResolvedValue(undefined),
-    invalidate: jest.fn().mockResolvedValue(undefined),
   };
 }

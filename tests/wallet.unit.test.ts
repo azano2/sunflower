@@ -35,6 +35,28 @@ describe('money amount', () => {
   );
 
   it.each([
+    [0.01, '0.01'],
+    [0.29, '0.29'],
+    [999_999_999.99, '999999999.99'],
+    [1_000_000_000, '1000000000.00'],
+  ])('preserves exact supported cents for %p', (input, expected) => {
+    const amount = MoneyAmount.from(input);
+
+    expect(amount.serialize()).toBe(expected);
+    expect(amount.decimal().times(100).isInteger()).toBe(true);
+  });
+
+  it.each([
+    1_000_000_000.01,
+    Number.MAX_SAFE_INTEGER,
+    Number.MAX_VALUE,
+    Number.NEGATIVE_INFINITY,
+  ])('rejects unsafe public amount %p', (amount) => {
+    expect(isValidMoneyAmount(amount)).toBe(false);
+    expect(() => MoneyAmount.from(amount)).toThrow(InvalidMoneyAmountError);
+  });
+
+  it.each([
     [1, '1.00'],
     [10.1, '10.10'],
     [0.01, '0.01'],
@@ -93,6 +115,25 @@ describe('wallet DTO validation', () => {
     const dto = plainToInstance(Dto, { amount: 10.25, currency: 'SC' });
     expect(await validate(dto)).toHaveLength(0);
   });
+
+  it.each([DepositDto, WithdrawDto, BetDto, WinDto])(
+    'rejects values above the public maximum for %p',
+    async (Dto) => {
+      const dto = plainToInstance(Dto, {
+        amount: 1_000_000_000.01,
+        currency: 'SC',
+        gameId: 'game',
+        betTransactionId: 'bet',
+      });
+      const errors = await validate(dto);
+
+      expect(errors).not.toHaveLength(0);
+      expect(errors[0].constraints).toMatchObject({
+        isMoneyAmount:
+          'amount must be positive, finite, no greater than 1000000000.00, and have at most two decimal places',
+      });
+    },
+  );
 
   it('rejects empty currency and operation-specific references', async () => {
     const bet = plainToInstance(BetDto, { amount: 1, currency: '', gameId: '' });

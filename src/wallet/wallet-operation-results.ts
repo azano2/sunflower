@@ -1,4 +1,3 @@
-import type { TransactionStatus, TransactionType } from '@prisma/client';
 import type { Decimal } from 'decimal.js';
 import type { WalletDomainError } from './wallet.errors';
 import type {
@@ -7,6 +6,8 @@ import type {
   WalletCommandResult,
   WalletFailure,
   WalletQueryResult,
+  TransactionStatus,
+  TransactionType,
 } from './wallet.types';
 import { formatMoney } from './wallet.money';
 
